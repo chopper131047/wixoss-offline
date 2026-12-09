@@ -1,0 +1,181 @@
+package offline.ai;
+
+import open.batoru.core.gameplay.CardIndex;
+import open.batoru.core.gameplay.GameConst.CardLocation;
+import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
+import open.batoru.core.gameplay.pickers.TargetFilter.TargetHint;
+import open.batoru.data.ability.Ability;
+import open.batoru.game.FieldZone;
+import open.batoru.game._3d.Card3D;
+
+import java.util.List;
+
+/**
+ * Pluggable AI decision interface.
+ * Phase 2 uses HeuristicDecisionProvider (100% offline Tactical Heuristic).
+ * Future Phase 3 can plug in an LlmDecisionProvider (Ollama / Gemini / OpenAI API)
+ * without changing AiController, AiOverlayResolver, or AiPhaseStrategy.
+ */
+public interface AiDecisionProvider {
+
+    enum FreeActionKind {
+        PLAY_SIGNI,
+        CAST_SPELL,
+        ACTIVATE_FIELD_ABILITY,
+        USE_LRIG_DECK_ABILITY,
+        ATTACK_SIGNI,
+        ATTACK_LRIG,
+        PASS_PHASE
+    }
+
+    final class AiFreeAction {
+        public final FreeActionKind kind;
+        public final String label;
+        public final Card3D card3D;
+        public final CardIndex cardIndex;
+        public final Ability ability;
+        public final SIGNIZonePosition targetLane;
+        public final double heuristicScore;
+
+        public AiFreeAction(FreeActionKind kind, String label, Card3D card3D, CardIndex cardIndex,
+                            Ability ability, SIGNIZonePosition targetLane, double heuristicScore) {
+            this.kind = kind;
+            this.label = label;
+            this.card3D = card3D;
+            this.cardIndex = cardIndex;
+            this.ability = ability;
+            this.targetLane = targetLane;
+            this.heuristicScore = heuristicScore;
+        }
+
+        public static AiFreeAction pass(String reason) {
+            return new AiFreeAction(FreeActionKind.PASS_PHASE, "PASS (" + reason + ")", null, null, null, null, 0.0);
+        }
+
+        @Override
+        public String toString() {
+            return kind + ": " + label + " [score=" + String.format("%.1f", heuristicScore) + "]";
+        }
+    }
+
+    enum PromptKind {
+        MULLIGAN,
+        ENER_CHARGE,
+        TARGET_CARD,
+        TARGET_ZONE,
+        SEARCH_DECK,
+        DISCARD,
+        EXCEED,
+        GUARD_YES_NO,
+        GUARD_COST,
+        CHOICE_YES_NO,
+        CHOICE_COST,
+        CHOICE_MODE,
+        LIFE_BURST,
+        CATALOG_CRAFT,
+        GENERIC
+    }
+
+    final class AiPromptContext {
+        public final PromptKind kind;
+        public final String title;
+        public final String description;
+        public final TargetHint targetHint;
+        public final boolean optional;
+
+        public AiPromptContext(PromptKind kind, String title, String description, TargetHint targetHint, boolean optional) {
+            this.kind = kind != null ? kind : PromptKind.GENERIC;
+            this.title = title != null ? title : "";
+            this.description = description != null ? description : "";
+            this.targetHint = targetHint;
+            this.optional = optional;
+        }
+    }
+
+    final class AiCardOption {
+        public final int index;
+        public final Card3D card3D;
+        public final CardIndex cardIndex;
+        public final String name;
+        public final String imageSet;
+        public final String cardType;
+        public final int level;
+        public final double power;
+        public final String primaryColor;
+        public final boolean isOwnCard;
+        public final CardLocation location;
+        public final boolean isServant;
+        public final boolean hasLifeBurst;
+        public final boolean isDowned;
+
+        public AiCardOption(int index, Card3D card3D, CardIndex cardIndex, String name, String imageSet,
+                            String cardType, int level, double power, String primaryColor,
+                            boolean isOwnCard, CardLocation location, boolean isServant,
+                            boolean hasLifeBurst, boolean isDowned) {
+            this.index = index;
+            this.card3D = card3D;
+            this.cardIndex = cardIndex;
+            this.name = name != null ? name : "";
+            this.imageSet = imageSet != null ? imageSet : "";
+            this.cardType = cardType != null ? cardType : "";
+            this.level = level;
+            this.power = power;
+            this.primaryColor = primaryColor != null ? primaryColor : "COLORLESS";
+            this.isOwnCard = isOwnCard;
+            this.location = location;
+            this.isServant = isServant;
+            this.hasLifeBurst = hasLifeBurst;
+            this.isDowned = isDowned;
+        }
+    }
+
+    final class AiZoneOption {
+        public final int index;
+        public final FieldZone zone;
+        public final SIGNIZonePosition position;
+        public final boolean isOwnZone;
+        public final boolean isOccupied;
+        public final double currentSigniPower;
+        public final boolean oppLaneOccupied;
+        public final double oppLanePower;
+
+        public AiZoneOption(int index, FieldZone zone, SIGNIZonePosition position, boolean isOwnZone,
+                            boolean isOccupied, double currentSigniPower,
+                            boolean oppLaneOccupied, double oppLanePower) {
+            this.index = index;
+            this.zone = zone;
+            this.position = position;
+            this.isOwnZone = isOwnZone;
+            this.isOccupied = isOccupied;
+            this.currentSigniPower = currentSigniPower;
+            this.oppLaneOccupied = oppLaneOccupied;
+            this.oppLanePower = oppLanePower;
+        }
+    }
+
+    /** Choose the best free action in Main / Attack / Cut-In Phase (or PASS_PHASE). */
+    AiFreeAction chooseFreeAction(AiStateSerializer.AiBoardSnapshot state, List<AiFreeAction> legalActions);
+
+    /** Choose between minPicks and maxPicks indices from the validated card options. */
+    List<Integer> chooseCardIndices(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
+                                    List<AiCardOption> candidates, int minPicks, int maxPicks);
+
+    /** Choose between minPicks and maxPicks indices from the validated zone options. */
+    List<Integer> chooseZoneIndices(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
+                                    List<AiZoneOption> candidates, int minPicks, int maxPicks);
+
+    /** Choose Yes (true) or No (false) for confirmation / Guard / ability prompts. */
+    boolean chooseYesNo(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx);
+
+    /** Choose mode indices (from enabledModes) between minPicks and maxPicks. */
+    List<Integer> chooseModeIndices(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
+                                    List<String> enabledModes, int minPicks, int maxPicks);
+
+    /** Choose a payable cost ID from payableCostIds, or -1 to skip if canSkip is true. */
+    int chooseCostIndex(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
+                        List<Integer> payableCostIds, boolean canSkip);
+
+    /** Choose minPicks indices from a card catalog list (e.g., Mel Craft Acce). */
+    List<Integer> chooseCatalogIndices(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
+                                       List<String> imageSets, int minPicks);
+}

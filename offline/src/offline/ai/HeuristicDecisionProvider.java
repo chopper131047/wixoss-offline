@@ -1,0 +1,190 @@
+package offline.ai;
+
+import offline.ai.AiStateSerializer.AiBoardSnapshot;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Random;
+
+/**
+ * Default Phase 2 Tactical Heuristic implementation of AiDecisionProvider.
+ * Also serves as the deterministic fallback for a future LlmDecisionProvider.
+ */
+public final class HeuristicDecisionProvider implements AiDecisionProvider {
+
+    private final AiDifficulty difficulty;
+    private final Random rng;
+
+    public HeuristicDecisionProvider(AiDifficulty difficulty) {
+        this(difficulty, new Random());
+    }
+
+    public HeuristicDecisionProvider(AiDifficulty difficulty, Random rng) {
+        this.difficulty = difficulty != null ? difficulty : AiDifficulty.NORMAL;
+        this.rng = rng != null ? rng : new Random();
+    }
+
+    public AiDifficulty getDifficulty() {
+        return difficulty;
+    }
+
+    @Override
+    public AiFreeAction chooseFreeAction(AiBoardSnapshot state, List<AiFreeAction> legalActions) {
+        if (legalActions == null || legalActions.isEmpty()) {
+            return AiFreeAction.pass("no legal actions");
+        }
+        AiFreeAction best = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (AiFreeAction act : legalActions) {
+            double s = act.heuristicScore + noise(25.0);
+            if (s > bestScore) {
+                bestScore = s;
+                best = act;
+            }
+        }
+        return best != null ? best : AiFreeAction.pass("fallback");
+    }
+
+    @Override
+    public List<Integer> chooseCardIndices(AiBoardSnapshot state, AiPromptContext ctx,
+                                           List<AiCardOption> candidates, int minPicks, int maxPicks) {
+        List<Integer> result = new ArrayList<>();
+        if (candidates == null || candidates.isEmpty() || maxPicks <= 0) return result;
+
+        int effMin = Math.max(0, Math.min(minPicks, candidates.size()));
+        int effMax = Math.max(effMin, Math.min(maxPicks, candidates.size()));
+        if (ctx.kind == PromptKind.ENER_CHARGE) {
+            effMax = Math.min(effMax, 1);
+        }
+
+        List<ScoredIndex> scored = new ArrayList<>(candidates.size());
+        for (AiCardOption c : candidates) {
+            double s;
+            switch (ctx.kind) {
+                case MULLIGAN:
+                    s = AiBoardEvaluator.scoreMulliganReturn(state, c);
+                    break;
+                case ENER_CHARGE:
+                    s = AiBoardEvaluator.scoreEnerCharge(state, c);
+                    break;
+                case DISCARD:
+                    s = AiBoardEvaluator.scoreDiscard(state, c);
+                    break;
+                default:
+                    s = AiBoardEvaluator.scoreTargetCard(state, c, ctx.targetHint);
+                    break;
+            }
+            scored.add(new ScoredIndex(c.index, s + noise(15.0)));
+        }
+        scored.sort(Comparator.comparingDouble((ScoredIndex si) -> si.score).reversed());
+
+        for (ScoredIndex si : scored) {
+            if (result.size() >= effMax) break;
+            if (result.size() < effMin) {
+                result.add(si.index);
+            } else {
+                // Optional additional picks: only pick if score is strictly positive
+                double threshold = (ctx.kind == PromptKind.MULLIGAN) ? 10.0 : 5.0;
+                if (si.score > threshold) {
+                    result.add(si.index);
+                }
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public List<Integer> chooseZoneIndices(AiBoardSnapshot state, AiPromptContext ctx,
+                                           List<AiZoneOption> candidates, int minPicks, int maxPicks) {
+        List<Integer> result = new ArrayList<>();
+        if (candidates == null || candidates.isEmpty() || maxPicks <= 0) return result;
+
+        int effMin = Math.max(0, Math.min(minPicks, candidates.size()));
+        int effMax = Math.max(effMin, Math.min(maxPicks, candidates.size()));
+        if (ctx.kind == PromptKind.ENER_CHARGE) {
+            effMax = Math.min(effMax, 1);
+        }
+
+        List<ScoredIndex> scored = new ArrayList<>(candidates.size());
+        for (AiZoneOption z : candidates) {
+            scored.add(new ScoredIndex(z.index, AiBoardEvaluator.scoreZoneOption(state, z) + noise(10.0)));
+        }
+        scored.sort(Comparator.comparingDouble((ScoredIndex si) -> si.score).reversed());
+
+        for (int i = 0; i < scored.size() && result.size() < effMax; i++) {
+            if (result.size() < effMin || scored.get(i).score > 15.0) {
+                result.add(scored.get(i).index);
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public boolean chooseYesNo(AiBoardSnapshot state, AiPromptContext ctx) {
+        if (ctx.kind == PromptKind.GUARD_YES_NO || (state != null && state.guardStep)) {
+            return AiBoardEvaluator.shouldGuard(state, difficulty);
+        }
+        // Warn confirmation about skipping Grow -> say NO (don't skip) if title/desc mentions warn
+        if (ctx.title.toLowerCase().contains("warn") || ctx.description.toLowerCase().contains("skip")) {
+            return false;
+        }
+        // Default: activate beneficial optional effects
+        return true;
+    }
+
+    @Override
+    public List<Integer> chooseModeIndices(AiBoardSnapshot state, AiPromptContext ctx,
+                                           List<String> enabledModes, int minPicks, int maxPicks) {
+        List<Integer> picks = new ArrayList<>();
+        if (enabledModes == null || enabledModes.isEmpty()) return picks;
+        int target = Math.max(1, Math.min(maxPicks, enabledModes.size()));
+        if (minPicks > target) target = Math.min(minPicks, enabledModes.size());
+        for (int i = 0; i < target; i++) {
+            picks.add(i);
+        }
+        return picks;
+    }
+
+    @Override
+    public int chooseCostIndex(AiBoardSnapshot state, AiPromptContext ctx,
+                               List<Integer> payableCostIds, boolean canSkip) {
+        if (payableCostIds == null || payableCostIds.isEmpty()) return -1;
+        if (ctx.kind == PromptKind.GUARD_COST || (state != null && state.guardStep)) {
+            if (canSkip && !AiBoardEvaluator.shouldGuard(state, difficulty)) {
+                return -1;
+            }
+        }
+        // Pick first payable cost (usually cheapest / primary cost option)
+        return payableCostIds.get(0);
+    }
+
+    @Override
+    public List<Integer> chooseCatalogIndices(AiBoardSnapshot state, AiPromptContext ctx,
+                                              List<String> imageSets, int minPicks) {
+        List<Integer> picks = new ArrayList<>();
+        if (imageSets == null || imageSets.isEmpty()) return picks;
+        int count = Math.max(1, Math.min(minPicks, imageSets.size()));
+        int start = (difficulty == AiDifficulty.EASY && imageSets.size() > count)
+                ? rng.nextInt(imageSets.size() - count + 1) : 0;
+        for (int i = 0; i < count; i++) {
+            picks.add((start + i) % imageSets.size());
+        }
+        return picks;
+    }
+
+    private double noise(double scale) {
+        if (difficulty.noiseAmplitude <= 0.0) return 0.0;
+        return (rng.nextDouble() * 2.0 - 1.0) * scale * difficulty.noiseAmplitude;
+    }
+
+    private static final class ScoredIndex {
+        final int index;
+        final double score;
+
+        ScoredIndex(int index, double score) {
+            this.index = index;
+            this.score = score;
+        }
+    }
+}

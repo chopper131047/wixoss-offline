@@ -1,0 +1,12 @@
+# Ignore upstream Open!batoru files, binaries, assets, and runtime/build outputs
+/*
+
+# Track only the Offline 2P & AI Mod source, tests, build script, and launcher
+!.gitignore
+!README.md
+!LAUNCH_OFFLINE_2P.bat
+!offline/
+offline/*
+!offline/build.bat
+!offline/src/
+!offline/tests/

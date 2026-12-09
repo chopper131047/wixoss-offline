@@ -1,0 +1,598 @@
+package offline.launcher;
+
+import javafx.application.Application;
+import javafx.application.Platform;
+import javafx.collections.FXCollections;
+import javafx.geometry.Insets;
+import javafx.geometry.Pos;
+import javafx.geometry.Rectangle2D;
+import javafx.scene.Scene;
+import javafx.scene.control.Alert;
+import javafx.scene.control.Button;
+import javafx.scene.control.CheckBox;
+import javafx.scene.control.ComboBox;
+import javafx.scene.control.Label;
+import javafx.scene.control.Separator;
+import javafx.scene.control.TextField;
+import javafx.scene.layout.GridPane;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.VBox;
+import javafx.stage.FileChooser;
+import javafx.stage.Screen;
+import javafx.stage.Stage;
+import offline.common.OfflineConfig;
+import offline.server.DeckFileLoader;
+import offline.server.GameSession;
+import offline.server.OfflineServerMain;
+
+import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Properties;
+import java.util.stream.Stream;
+
+/**
+ * Offline 2-Player Deck Selector & Match Launcher GUI for Open!batoru.
+ */
+public final class OfflineLauncherApp extends Application {
+
+    private static final Path CONFIG_PATH = Path.of("offline", "launcher.cfg");
+    private static final Path DECKS_DIR = Path.of("decks");
+
+    private static final String MODE_VS_AI = "VS AI (Single Window)";
+    private static final String MODE_SOLO_2P = "2-Side Solo (Dual Windows)";
+
+    private ComboBox<String> modeCombo;
+    private ComboBox<String> aiDifficultyCombo;
+    private CheckBox hideAiWindowCheck;
+    private Label p1RoleLabel;
+    private Label p2RoleLabel;
+    private Label subHeaderLabel;
+
+    private ComboBox<String> p1DeckCombo;
+    private ComboBox<String> p2DeckCombo;
+    private TextField p1NameField;
+    private TextField p2NameField;
+    private Label p1SummaryLabel;
+    private Label p2SummaryLabel;
+
+    private ComboBox<String> formatCombo;
+    private ComboBox<String> startingCombo;
+    private CheckBox allowRestrictedCheck;
+    private CheckBox allowUnreleasedCheck;
+    private CheckBox sideBySideCheck;
+
+    private Button startButton;
+    private Button stopButton;
+    private Label statusLabel;
+
+    private OfflineServerMain activeServer;
+    private Process p1Process;
+    private Process p2Process;
+    private int matchCounter = 0;
+    private volatile boolean cardsReady = false;
+
+    @Override
+    public void start(Stage stage) {
+        stage.setTitle("Open!batoru — Offline Launcher (VS AI / 2-Side Solo)");
+
+        VBox root = new VBox(12);
+        root.setPadding(new Insets(16));
+        root.setStyle("-fx-background-color: #1e222a; -fx-font-family: 'Segoe UI', Verdana, sans-serif; -fx-font-size: 13px;");
+
+        Label header = new Label("Open!batoru Offline Launcher");
+        header.setStyle("-fx-text-fill: #e6edf3; -fx-font-size: 18px; -fx-font-weight: bold;");
+
+        subHeaderLabel = new Label("เลือกโหมด (VS AI หรือเล่น 2 ฝั่งเอง) และเลือกเด็คทั้ง 2 ฝั่งเพื่อเริ่มเล่นแบบ Offline 100%");
+        subHeaderLabel.setStyle("-fx-text-fill: #9aa4b2; -fx-font-size: 12px;");
+
+        // Play Mode & AI Settings Bar
+        HBox modeBar = new HBox(12);
+        modeBar.setAlignment(Pos.CENTER_LEFT);
+        modeBar.setPadding(new Insets(10));
+        modeBar.setStyle("-fx-background-color: #262b36; -fx-background-radius: 8;");
+
+        modeCombo = new ComboBox<>(FXCollections.observableArrayList(MODE_VS_AI, MODE_SOLO_2P));
+        modeCombo.setValue(MODE_VS_AI);
+        aiDifficultyCombo = new ComboBox<>(FXCollections.observableArrayList("EASY", "NORMAL", "HARD"));
+        aiDifficultyCombo.setValue("NORMAL");
+        hideAiWindowCheck = styledCheckBox("Hide AI Window", true);
+
+        modeBar.getChildren().addAll(
+                styledLabel("Mode:"), modeCombo,
+                styledLabel("AI Difficulty:"), aiDifficultyCombo,
+                hideAiWindowCheck
+        );
+
+        // Deck Selection Grid
+        GridPane deckGrid = new GridPane();
+        deckGrid.setHgap(10);
+        deckGrid.setVgap(8);
+        deckGrid.setPadding(new Insets(10));
+        deckGrid.setStyle("-fx-background-color: #262b36; -fx-background-radius: 8;");
+
+        p1NameField = styledTextField("Player 1");
+        p1NameField.setPrefWidth(130);
+        p1DeckCombo = new ComboBox<>();
+        p1DeckCombo.setMaxWidth(Double.MAX_VALUE);
+        p1DeckCombo.setEditable(true);
+        GridPane.setHgrow(p1DeckCombo, Priority.ALWAYS);
+        Button p1Browse = styledSmallButton("Browse...");
+        p1SummaryLabel = summaryLabel("Loading card database...");
+
+        p2NameField = styledTextField("AI Opponent");
+        p2NameField.setPrefWidth(130);
+        p2DeckCombo = new ComboBox<>();
+        p2DeckCombo.setMaxWidth(Double.MAX_VALUE);
+        p2DeckCombo.setEditable(true);
+        GridPane.setHgrow(p2DeckCombo, Priority.ALWAYS);
+        Button p2Browse = styledSmallButton("Browse...");
+        p2SummaryLabel = summaryLabel("Loading card database...");
+
+        Button refreshBtn = styledSmallButton("Refresh Decks");
+        refreshBtn.setOnAction(e -> refreshDeckList());
+
+        p1RoleLabel = styledLabel("Player (You - HOST):");
+        p2RoleLabel = styledLabel("AI Opponent (GUEST):");
+
+        deckGrid.add(p1RoleLabel, 0, 0);
+        deckGrid.add(p1NameField, 1, 0);
+        deckGrid.add(p1DeckCombo, 2, 0);
+        deckGrid.add(p1Browse, 3, 0);
+        deckGrid.add(p1SummaryLabel, 2, 1, 2, 1);
+
+        deckGrid.add(p2RoleLabel, 0, 2);
+        deckGrid.add(p2NameField, 1, 2);
+        deckGrid.add(p2DeckCombo, 2, 2);
+        deckGrid.add(p2Browse, 3, 2);
+        deckGrid.add(p2SummaryLabel, 2, 3, 2, 1);
+
+        HBox refreshRow = new HBox(refreshBtn);
+        refreshRow.setAlignment(Pos.CENTER_RIGHT);
+        deckGrid.add(refreshRow, 2, 4, 2, 1);
+
+        p1Browse.setOnAction(e -> browseDeck(stage, p1DeckCombo));
+        p2Browse.setOnAction(e -> browseDeck(stage, p2DeckCombo));
+        p1DeckCombo.valueProperty().addListener((obs, o, n) -> updateDeckSummary(n, p1SummaryLabel));
+        p2DeckCombo.valueProperty().addListener((obs, o, n) -> updateDeckSummary(n, p2SummaryLabel));
+
+        // Match Settings Grid
+        GridPane optGrid = new GridPane();
+        optGrid.setHgap(12);
+        optGrid.setVgap(8);
+        optGrid.setPadding(new Insets(10));
+        optGrid.setStyle("-fx-background-color: #262b36; -fx-background-radius: 8;");
+
+        formatCombo = new ComboBox<>(FXCollections.observableArrayList("DIVA", "KEY", "ALLSTAR"));
+        formatCombo.setValue("DIVA");
+        startingCombo = new ComboBox<>(FXCollections.observableArrayList("RANDOM", "HOST", "GUEST"));
+        startingCombo.setValue("RANDOM");
+
+        allowRestrictedCheck = styledCheckBox("Allow Restricted Cards", true);
+        allowUnreleasedCheck = styledCheckBox("Allow Unreleased Cards", true);
+        sideBySideCheck = styledCheckBox("Auto Arrange Left / Right Windows", true);
+
+        optGrid.add(styledLabel("Format:"), 0, 0);
+        optGrid.add(formatCombo, 1, 0);
+        optGrid.add(styledLabel("Starting Player:"), 2, 0);
+        optGrid.add(startingCombo, 3, 0);
+
+        HBox checks = new HBox(16, allowRestrictedCheck, allowUnreleasedCheck, sideBySideCheck);
+        optGrid.add(checks, 0, 1, 4, 1);
+
+        // Action buttons
+        startButton = new Button("Start VS AI Match");
+        startButton.setStyle("-fx-background-color: #2ea043; -fx-text-fill: white; -fx-font-weight: bold; -fx-font-size: 14px; -fx-padding: 8 20; -fx-background-radius: 6;");
+        startButton.setDisable(true);
+        startButton.setOnAction(e -> startMatch());
+
+        stopButton = new Button("Stop Match / Close Windows");
+        stopButton.setStyle("-fx-background-color: #da3633; -fx-text-fill: white; -fx-font-weight: bold; -fx-font-size: 13px; -fx-padding: 8 16; -fx-background-radius: 6;");
+        stopButton.setDisable(true);
+        stopButton.setOnAction(e -> stopActiveMatch());
+
+        HBox btnRow = new HBox(12, startButton, stopButton);
+        btnRow.setAlignment(Pos.CENTER);
+
+        statusLabel = new Label("Initializing card database...");
+        statusLabel.setStyle("-fx-text-fill: #79c0ff; -fx-font-size: 12px;");
+
+        root.getChildren().addAll(header, subHeaderLabel, new Separator(), modeBar, deckGrid, optGrid, btnRow, statusLabel);
+
+        modeCombo.valueProperty().addListener((obs, o, n) -> updateModeUi());
+        hideAiWindowCheck.selectedProperty().addListener((obs, o, n) -> updateModeUi());
+
+        refreshDeckList();
+        loadSavedConfig();
+        updateModeUi();
+
+        Scene scene = new Scene(root, 760, 480);
+        stage.setScene(scene);
+        stage.setOnCloseRequest(e -> stopActiveMatch());
+        stage.show();
+
+        // Load card database on background thread so UI appears immediately
+        Thread loader = new Thread(() -> {
+            try {
+                DeckFileLoader.ensureCardsLoaded();
+                cardsReady = true;
+                Platform.runLater(() -> {
+                    startButton.setDisable(false);
+                    statusLabel.setText("Ready! Select decks for both players and click Start Offline 2P Match.");
+                    updateDeckSummary(p1DeckCombo.getValue(), p1SummaryLabel);
+                    updateDeckSummary(p2DeckCombo.getValue(), p2SummaryLabel);
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    statusLabel.setText("Error loading cards: " + ex.getMessage());
+                    statusLabel.setStyle("-fx-text-fill: #f85149;");
+                });
+            }
+        }, "OfflineLauncher-CardLoader");
+        loader.setDaemon(true);
+        loader.start();
+    }
+
+    private void refreshDeckList() {
+        List<String> items = new ArrayList<>();
+        if (Files.isDirectory(DECKS_DIR)) {
+            try (Stream<Path> s = Files.list(DECKS_DIR)) {
+                s.filter(p -> p.getFileName().toString().toLowerCase().endsWith(".deck"))
+                 .sorted(Comparator.comparing(p -> p.getFileName().toString().toLowerCase()))
+                 .forEach(p -> items.add("decks\\" + p.getFileName().toString()));
+            } catch (Exception e) {
+                System.err.println("[OfflineLauncher] Failed to list decks: " + e);
+            }
+        }
+        String prev1 = p1DeckCombo.getValue();
+        String prev2 = p2DeckCombo.getValue();
+        p1DeckCombo.setItems(FXCollections.observableArrayList(items));
+        p2DeckCombo.setItems(FXCollections.observableArrayList(items));
+
+        if (prev1 != null && !prev1.isEmpty()) p1DeckCombo.setValue(prev1);
+        else if (!items.isEmpty()) p1DeckCombo.setValue(items.get(0));
+
+        if (prev2 != null && !prev2.isEmpty()) p2DeckCombo.setValue(prev2);
+        else if (items.size() > 1) p2DeckCombo.setValue(items.get(1));
+        else if (!items.isEmpty()) p2DeckCombo.setValue(items.get(0));
+    }
+
+    private void browseDeck(Stage stage, ComboBox<String> target) {
+        FileChooser fc = new FileChooser();
+        fc.setTitle("Select WIXOSS Deck (.deck)");
+        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("Open!batoru Deck (*.deck)", "*.deck"));
+        if (Files.isDirectory(DECKS_DIR)) {
+            fc.setInitialDirectory(DECKS_DIR.toFile());
+        }
+        File chosen = fc.showOpenDialog(stage);
+        if (chosen != null) {
+            target.setValue(chosen.getAbsolutePath());
+        }
+    }
+
+    private void updateDeckSummary(String deckPathStr, Label label) {
+        if (!cardsReady) return;
+        if (deckPathStr == null || deckPathStr.trim().isEmpty()) {
+            label.setText("No deck selected");
+            return;
+        }
+        Path p = Path.of(deckPathStr.trim());
+        if (!Files.exists(p)) {
+            label.setText("File not found: " + deckPathStr);
+            label.setStyle("-fx-text-fill: #f85149; -fx-font-size: 11px;");
+            return;
+        }
+        try {
+            DeckFileLoader.ParsedDeck d = DeckFileLoader.loadDeck(p);
+            String center = d.lrigDeck.isEmpty() ? "?" : d.lrigDeck.get(0);
+            String assist = d.hasAssistLRIG ? " + 2 Assist LRIGs" : "";
+            label.setText("Main: " + d.mainDeck.size() + " | LRIG: " + d.lrigDeck.size()
+                    + " (Center: " + center + assist + ")");
+            label.setStyle("-fx-text-fill: #8b949e; -fx-font-size: 11px;");
+        } catch (Exception ex) {
+            label.setText("Invalid deck: " + ex.getMessage());
+            label.setStyle("-fx-text-fill: #f85149; -fx-font-size: 11px;");
+        }
+    }
+
+    private void startMatch() {
+        String d1Str = p1DeckCombo.getValue();
+        String d2Str = p2DeckCombo.getValue();
+        if (d1Str == null || d1Str.trim().isEmpty() || d2Str == null || d2Str.trim().isEmpty()) {
+            showError("Please select decks for both Player 1 and Player 2.");
+            return;
+        }
+        Path d1 = Path.of(d1Str.trim());
+        Path d2 = Path.of(d2Str.trim());
+        if (!Files.exists(d1) || !Files.exists(d2)) {
+            showError("One or both deck files could not be found.");
+            return;
+        }
+
+        stopActiveMatch();
+        saveConfig();
+
+        try {
+            Files.createDirectories(Path.of("offline", "logs"));
+            int portOffset = (matchCounter++) % 10;
+            int gameId = 90000 + matchCounter;
+            long seed = System.currentTimeMillis();
+
+            String p1Name = p1NameField.getText().trim().isEmpty() ? "Player 1" : p1NameField.getText().trim();
+            String p2Name = p2NameField.getText().trim().isEmpty() ? "Player 2" : p2NameField.getText().trim();
+            String format = formatCombo.getValue();
+            String starting = startingCombo.getValue();
+            int roomFlags = 1
+                    | (allowUnreleasedCheck.isSelected() ? 2 : 0)
+                    | (allowRestrictedCheck.isSelected() ? 4 : 0);
+
+            activeServer = new OfflineServerMain();
+            activeServer.startSession(d1, d2, starting, portOffset, seed);
+
+            boolean vsAi = isVsAiMode();
+            boolean hideAi = vsAi && hideAiWindowCheck.isSelected();
+            String aiDiff = aiDifficultyCombo.getValue() != null ? aiDifficultyCombo.getValue() : "NORMAL";
+
+            Rectangle2D bounds = Screen.getPrimary().getVisualBounds();
+            double halfW = Math.floor(bounds.getWidth() / 2.0);
+            double fullH = Math.floor(bounds.getHeight());
+            boolean arrange = sideBySideCheck.isSelected();
+
+            Double p1X, p1Y, p1W, p1H;
+            if (hideAi) {
+                // Single-window VS AI: open Player 1 centered at 85% of screen
+                p1W = Math.floor(bounds.getWidth() * 0.85);
+                p1H = Math.floor(bounds.getHeight() * 0.88);
+                p1X = Math.floor(bounds.getMinX() + (bounds.getWidth() - p1W) / 2.0);
+                p1Y = Math.floor(bounds.getMinY() + (bounds.getHeight() - p1H) / 2.0);
+            } else {
+                p1X = arrange ? bounds.getMinX() : null;
+                p1Y = arrange ? bounds.getMinY() : null;
+                p1W = arrange ? halfW : null;
+                p1H = arrange ? fullH : null;
+            }
+
+            p1Process = spawnClient(
+                    "HOST", p1Name, p2Name, GameSession.HOST_KEY,
+                    portOffset, gameId, format, starting, roomFlags,
+                    "offline/logs/lastgame_p1.log",
+                    p1X, p1Y, p1W, p1H,
+                    false, null, false
+            );
+
+            p2Process = spawnClient(
+                    "GUEST", p2Name, p1Name, GameSession.GUEST_KEY,
+                    portOffset, gameId, format, starting, roomFlags,
+                    "offline/logs/lastgame_p2.log",
+                    arrange && !hideAi ? (bounds.getMinX() + halfW) : null,
+                    arrange && !hideAi ? bounds.getMinY() : null,
+                    arrange && !hideAi ? halfW : null,
+                    arrange && !hideAi ? fullH : null,
+                    vsAi, aiDiff, hideAi
+            );
+
+            stopButton.setDisable(false);
+            String modeTag = vsAi ? ("VS AI [" + aiDiff + "]") : "2-Side Solo";
+            statusLabel.setText("Match #" + gameId + " (" + modeTag + ") running on 127.0.0.1:"
+                    + (OfflineConfig.PORT_GAME_BASE + portOffset)
+                    + " (" + d1.getFileName() + " vs " + d2.getFileName() + ")");
+            statusLabel.setStyle("-fx-text-fill: #3fb950; -fx-font-size: 12px;");
+
+            // Monitor process exit (in single-window VS AI, closing Player 1 cleans up hidden AI & server automatically!)
+            final boolean autoCloseOnP1Exit = hideAi;
+            Thread watcher = new Thread(() -> {
+                try {
+                    if (p1Process != null) p1Process.waitFor();
+                    if (!autoCloseOnP1Exit && p2Process != null) p2Process.waitFor();
+                } catch (InterruptedException ignored) {}
+                Platform.runLater(() -> {
+                    if (activeServer != null) {
+                        statusLabel.setText(autoCloseOnP1Exit
+                                ? "Game window closed. Hidden AI & local server stopped cleanly."
+                                : "Both game windows closed. Ready for next match.");
+                        statusLabel.setStyle("-fx-text-fill: #79c0ff; -fx-font-size: 12px;");
+                        stopActiveMatch();
+                    }
+                });
+            }, "OfflineLauncher-Watcher");
+            watcher.setDaemon(true);
+            watcher.start();
+
+        } catch (Exception ex) {
+            ex.printStackTrace();
+            showError("Failed to start offline match: " + ex.getMessage());
+            stopActiveMatch();
+        }
+    }
+
+    private boolean isVsAiMode() {
+        return MODE_VS_AI.equals(modeCombo.getValue());
+    }
+
+    private void updateModeUi() {
+        boolean vsAi = isVsAiMode();
+        aiDifficultyCombo.setDisable(!vsAi);
+        hideAiWindowCheck.setDisable(!vsAi);
+        sideBySideCheck.setDisable(vsAi && hideAiWindowCheck.isSelected());
+
+        if (vsAi) {
+            p1RoleLabel.setText("Player (You - HOST):");
+            p2RoleLabel.setText("AI Opponent (GUEST):");
+            if ("Player 2".equals(p2NameField.getText().trim())) {
+                p2NameField.setText("AI (" + aiDifficultyCombo.getValue() + ")");
+            }
+            startButton.setText("Start VS AI Match");
+        } else {
+            p1RoleLabel.setText("Player 1 (HOST - ซ้าย):");
+            p2RoleLabel.setText("Player 2 (GUEST - ขวา):");
+            if (p2NameField.getText().trim().startsWith("AI")) {
+                p2NameField.setText("Player 2");
+            }
+            startButton.setText("Start Offline 2P Match");
+        }
+    }
+
+    private Process spawnClient(
+            String role, String myName, String opName, String keyHash,
+            int portOffset, int gameId, String format, String starting, int roomFlags,
+            String logFile, Double winX, Double winY, Double winW, Double winH,
+            boolean aiEnabled, String aiDifficulty, boolean aiHideWindow) throws Exception {
+
+        String javaExe = Path.of("jdk", "bin", "java.exe").toAbsolutePath().toString();
+        String jfxLib = "./jdk/jfx/lib";
+        String agentJar = "offline/build/offline-agent.jar";
+
+        List<String> cmd = new ArrayList<>();
+        cmd.add(javaExe);
+        cmd.add("-Dprism.forceGPU=true");
+        cmd.add("-Dprism.dirtyopts=false");
+        cmd.add("--module-path");
+        cmd.add(jfxLib);
+        cmd.add("--add-modules");
+        cmd.add("javafx.swing,javafx.web,java.compiler,java.desktop,java.instrument");
+        cmd.add("--add-exports");
+        cmd.add("java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED");
+        cmd.add("-Dfile.encoding=UTF-8");
+        cmd.add("-Dsun.stdout.encoding=UTF-8");
+        cmd.add("-Dsun.stderr.encoding=UTF-8");
+        cmd.add("-javaagent:" + agentJar);
+        cmd.add("-D" + OfflineConfig.PROP_ENABLED + "=true");
+        cmd.add("-D" + OfflineConfig.PROP_HOST + "=127.0.0.1");
+        cmd.add("-D" + OfflineConfig.PROP_AUTOSTART + "=true");
+        cmd.add("-D" + OfflineConfig.PROP_ROLE + "=" + role);
+        cmd.add("-D" + OfflineConfig.PROP_USERNAME + "=" + myName);
+        cmd.add("-D" + OfflineConfig.PROP_OPPONENT + "=" + opName);
+        cmd.add("-D" + OfflineConfig.PROP_KEYHASH + "=" + keyHash);
+        cmd.add("-D" + OfflineConfig.PROP_PORT_OFFSET + "=" + portOffset);
+        cmd.add("-D" + OfflineConfig.PROP_GAME_ID + "=" + gameId);
+        cmd.add("-D" + OfflineConfig.PROP_FORMAT + "=" + format);
+        cmd.add("-D" + OfflineConfig.PROP_STARTING_PLAYER + "=" + starting);
+        cmd.add("-D" + OfflineConfig.PROP_ROOM_FLAGS + "=" + roomFlags);
+        cmd.add("-D" + OfflineConfig.PROP_LOG_FILE + "=" + logFile);
+        if (winX != null) cmd.add("-D" + OfflineConfig.PROP_WIN_X + "=" + winX);
+        if (winY != null) cmd.add("-D" + OfflineConfig.PROP_WIN_Y + "=" + winY);
+        if (winW != null) cmd.add("-D" + OfflineConfig.PROP_WIN_W + "=" + winW);
+        if (winH != null) cmd.add("-D" + OfflineConfig.PROP_WIN_H + "=" + winH);
+        if (aiEnabled) {
+            cmd.add("-D" + OfflineConfig.PROP_AI_ENABLED + "=true");
+            cmd.add("-D" + OfflineConfig.PROP_AI_ENGINE + "=HEURISTIC");
+            cmd.add("-D" + OfflineConfig.PROP_AI_DIFFICULTY + "=" + (aiDifficulty != null ? aiDifficulty : "NORMAL"));
+            cmd.add("-D" + OfflineConfig.PROP_AI_HIDE_WINDOW + "=" + aiHideWindow);
+            cmd.add("-D" + OfflineConfig.PROP_AI_DELAY_MS + "=1200");
+        }
+        cmd.add("-jar");
+        cmd.add("OpenBatoru.jar");
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(Path.of("offline", "logs", "stdout_" + role.toLowerCase() + ".log").toFile());
+        return pb.start();
+    }
+
+    private void stopActiveMatch() {
+        if (p1Process != null && p1Process.isAlive()) {
+            p1Process.destroy();
+        }
+        if (p2Process != null && p2Process.isAlive()) {
+            p2Process.destroy();
+        }
+        p1Process = null;
+        p2Process = null;
+        if (activeServer != null) {
+            activeServer.stop();
+            activeServer = null;
+        }
+        if (stopButton != null) {
+            stopButton.setDisable(true);
+        }
+    }
+
+    private void loadSavedConfig() {
+        if (!Files.exists(CONFIG_PATH)) return;
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(CONFIG_PATH)) {
+            props.load(in);
+            if (props.containsKey("mode")) modeCombo.setValue(props.getProperty("mode"));
+            if (props.containsKey("ai.difficulty")) aiDifficultyCombo.setValue(props.getProperty("ai.difficulty"));
+            if (props.containsKey("ai.hideWindow")) hideAiWindowCheck.setSelected(Boolean.parseBoolean(props.getProperty("ai.hideWindow")));
+            if (props.containsKey("p1.deck")) p1DeckCombo.setValue(props.getProperty("p1.deck"));
+            if (props.containsKey("p2.deck")) p2DeckCombo.setValue(props.getProperty("p2.deck"));
+            if (props.containsKey("p1.name")) p1NameField.setText(props.getProperty("p1.name"));
+            if (props.containsKey("p2.name")) p2NameField.setText(props.getProperty("p2.name"));
+            if (props.containsKey("format")) formatCombo.setValue(props.getProperty("format"));
+            if (props.containsKey("starting")) startingCombo.setValue(props.getProperty("starting"));
+            if (props.containsKey("allowRestricted")) allowRestrictedCheck.setSelected(Boolean.parseBoolean(props.getProperty("allowRestricted")));
+            if (props.containsKey("allowUnreleased")) allowUnreleasedCheck.setSelected(Boolean.parseBoolean(props.getProperty("allowUnreleased")));
+            if (props.containsKey("sideBySide")) sideBySideCheck.setSelected(Boolean.parseBoolean(props.getProperty("sideBySide")));
+        } catch (Exception ignored) {}
+    }
+
+    private void saveConfig() {
+        Properties props = new Properties();
+        props.setProperty("mode", modeCombo.getValue());
+        props.setProperty("ai.difficulty", aiDifficultyCombo.getValue());
+        props.setProperty("ai.hideWindow", String.valueOf(hideAiWindowCheck.isSelected()));
+        if (p1DeckCombo.getValue() != null) props.setProperty("p1.deck", p1DeckCombo.getValue());
+        if (p2DeckCombo.getValue() != null) props.setProperty("p2.deck", p2DeckCombo.getValue());
+        props.setProperty("p1.name", p1NameField.getText());
+        props.setProperty("p2.name", p2NameField.getText());
+        props.setProperty("format", formatCombo.getValue());
+        props.setProperty("starting", startingCombo.getValue());
+        props.setProperty("allowRestricted", String.valueOf(allowRestrictedCheck.isSelected()));
+        props.setProperty("allowUnreleased", String.valueOf(allowUnreleasedCheck.isSelected()));
+        props.setProperty("sideBySide", String.valueOf(sideBySideCheck.isSelected()));
+        try {
+            Files.createDirectories(CONFIG_PATH.getParent());
+            try (OutputStream out = Files.newOutputStream(CONFIG_PATH)) {
+                props.store(out, "Open!batoru Offline 2P Launcher Config");
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static Label styledLabel(String text) {
+        Label l = new Label(text);
+        l.setStyle("-fx-text-fill: #c9d1d9; -fx-font-weight: bold;");
+        return l;
+    }
+
+    private static Label summaryLabel(String text) {
+        Label l = new Label(text);
+        l.setStyle("-fx-text-fill: #8b949e; -fx-font-size: 11px;");
+        return l;
+    }
+
+    private static TextField styledTextField(String def) {
+        TextField tf = new TextField(def);
+        tf.setStyle("-fx-background-color: #161b22; -fx-text-fill: #e6edf3; -fx-border-color: #30363d; -fx-border-radius: 4;");
+        return tf;
+    }
+
+    private static Button styledSmallButton(String text) {
+        Button b = new Button(text);
+        b.setStyle("-fx-background-color: #30363d; -fx-text-fill: #e6edf3; -fx-background-radius: 4;");
+        return b;
+    }
+
+    private static CheckBox styledCheckBox(String text, boolean selected) {
+        CheckBox cb = new CheckBox(text);
+        cb.setSelected(selected);
+        cb.setStyle("-fx-text-fill: #c9d1d9;");
+        return cb;
+    }
+
+    private static void showError(String msg) {
+        Alert a = new Alert(Alert.AlertType.ERROR, msg);
+        a.setHeaderText("Offline Launcher Error");
+        a.showAndWait();
+    }
+
+    public static void main(String[] args) {
+        launch(args);
+    }
+}

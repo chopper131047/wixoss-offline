@@ -1,0 +1,70 @@
+package offline.common;
+
+public final class OfflineConfig {
+    public static final String ORIG_HOST_IP = "51.68.136.140";
+    public static final String LOCAL_HOST = "127.0.0.1";
+
+    public static final int PORT_GATEWAY = 42001;
+    public static final int PORT_ROOMS = 42005;
+    public static final int PORT_GAME_BASE = 42007;
+    public static final int PORT_META = 42099;
+
+    public static final String PROP_ENABLED = "openbatoru.offline.enabled";
+    public static final String PROP_HOST = "openbatoru.offline.host";
+    public static final String PROP_AUTOSTART = "openbatoru.offline.autostart";
+    public static final String PROP_ROLE = "openbatoru.offline.role"; // HOST or GUEST
+    public static final String PROP_USERNAME = "openbatoru.offline.username";
+    public static final String PROP_OPPONENT = "openbatoru.offline.opponent";
+    public static final String PROP_KEYHASH = "openbatoru.offline.keyHash";
+    public static final String PROP_PORT_OFFSET = "openbatoru.offline.portOffset";
+    public static final String PROP_GAME_ID = "openbatoru.offline.gameId";
+    public static final String PROP_FORMAT = "openbatoru.offline.format"; // ALL_STAR, KEY, DIVA
+    public static final String PROP_STARTING_PLAYER = "openbatoru.offline.startingPlayer"; // RANDOM, HOST, GUEST
+    public static final String PROP_ROOM_FLAGS = "openbatoru.offline.roomFlags";
+    public static final String PROP_LOG_FILE = "openbatoru.offline.logFile";
+    public static final String PROP_WIN_X = "openbatoru.offline.winX";
+    public static final String PROP_WIN_Y = "openbatoru.offline.winY";
+    public static final String PROP_WIN_W = "openbatoru.offline.winW";
+    public static final String PROP_WIN_H = "openbatoru.offline.winH";
+
+    // Phase 2: AI Opponent settings
+    public static final String PROP_AI_ENABLED = "openbatoru.offline.ai.enabled";
+    public static final String PROP_AI_ENGINE = "openbatoru.offline.ai.engine"; // HEURISTIC (future: LLM)
+    public static final String PROP_AI_DIFFICULTY = "openbatoru.offline.ai.difficulty"; // EASY, NORMAL, HARD
+    public static final String PROP_AI_HIDE_WINDOW = "openbatoru.offline.ai.hideWindow";
+    public static final String PROP_AI_DELAY_MS = "openbatoru.offline.ai.delayMs";
+
+    public static boolean isOfflineEnabled() {
+        return "true".equalsIgnoreCase(System.getProperty(PROP_ENABLED, "false"));
+    }
+
+    public static String getTargetHost() {
+        return System.getProperty(PROP_HOST, LOCAL_HOST);
+    }
+
+    public static boolean isAiEnabled() {
+        return "true".equalsIgnoreCase(System.getProperty(PROP_AI_ENABLED, "false"));
+    }
+
+    public static String getAiEngine() {
+        return System.getProperty(PROP_AI_ENGINE, "HEURISTIC");
+    }
+
+    public static String getAiDifficulty() {
+        return System.getProperty(PROP_AI_DIFFICULTY, "NORMAL");
+    }
+
+    public static boolean isAiWindowHidden() {
+        return "true".equalsIgnoreCase(System.getProperty(PROP_AI_HIDE_WINDOW, "false"));
+    }
+
+    public static int getAiDelayMs() {
+        try {
+            return Math.max(100, Integer.parseInt(System.getProperty(PROP_AI_DELAY_MS, "1200")));
+        } catch (Exception e) {
+            return 1200;
+        }
+    }
+
+    private OfflineConfig() {}
+}

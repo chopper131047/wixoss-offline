@@ -1,0 +1,491 @@
+import jdk.internal.org.objectweb.asm.ClassReader;
+import offline.agent.ClassPatcher;
+import offline.common.OfflineConfig;
+import offline.common.PacketUtil;
+import offline.server.AuthoritativeGameState;
+import offline.server.DeckFileLoader;
+import offline.server.GameSession;
+import open.batoru.networking.PacketParser;
+import open.batoru.networking.UtilHash;
+
+import java.io.InputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+public final class OfflineProtocolTest {
+
+    private static int passed = 0;
+
+    private static void assertTrue(boolean cond, String msg) {
+        if (!cond) throw new AssertionError("ASSERT FAILED: " + msg);
+        passed++;
+    }
+
+    private static void assertEquals(Object expected, Object actual, String msg) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError("ASSERT FAILED: " + msg + " | expected=" + expected + ", actual=" + actual);
+        }
+        passed++;
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.setProperty(OfflineConfig.PROP_ENABLED, "true");
+        System.setProperty(OfflineConfig.PROP_HOST, "127.0.0.1");
+        System.setProperty(OfflineConfig.PROP_LOG_FILE, "offline/logs/test.log");
+        System.setProperty(OfflineConfig.PROP_WIN_W, "900");
+
+        testPacketAndChecksum();
+        testDeckLoading();
+        testAuthoritativeGameState();
+        testBytecodePatcher();
+        testLiveUdpGameSession();
+
+        System.out.println("============================================");
+        System.out.println("ALL AUTOMATED TESTS PASSED (" + passed + " assertions)!");
+        System.out.println("============================================");
+    }
+
+    private static void testPacketAndChecksum() {
+        String data = "1|10|-11~x26-P1/27|0|0|1";
+        assertEquals(UtilHash.generateChecksum(data), PacketUtil.md5Upper(data), "MD5 matches UtilHash");
+
+        String wire = PacketUtil.buildPacket("RQX", data);
+        PacketParser pp = new PacketParser(wire);
+        assertTrue(pp.isChecksumCorrect(), "OpenBatoru PacketParser accepts checksum");
+        assertEquals("RQX", pp.getPacketDataToken(), "Packet token matches");
+        assertEquals(6, pp.getDataArgsNum(), "Packet arg count matches");
+        assertEquals("-11~x26-P1/27", pp.getDataArgument(2), "Packet arg[2] matches");
+        System.out.println("[PASS] testPacketAndChecksum");
+    }
+
+    private static void testDeckLoading() throws Exception {
+        DeckFileLoader.ensureCardsLoaded();
+        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(Path.of("decks", "WDK01_RedDoping.deck"));
+        assertEquals(40, d1.mainDeck.size(), "WDK01 main deck size = 40");
+        assertEquals(10, d1.lrigDeck.size(), "WDK01 lrig deck size = 10");
+        assertTrue(!d1.hasAssistLRIG, "WDK01 has no assist LRIGs");
+
+        // Also test a Diva deck with Assist LRIGs
+        Path assistPath = Path.of("decks", "WXDi001_AncientSurprise.deck");
+        if (Files.exists(assistPath)) {
+            DeckFileLoader.ParsedDeck dAssist = DeckFileLoader.loadDeck(assistPath);
+            assertEquals(40, dAssist.mainDeck.size(), "WXDi001 main deck size = 40");
+            assertEquals(11, dAssist.lrigDeck.size(), "WXDi001 lrig deck size = 11");
+            assertTrue(dAssist.hasAssistLRIG, "WXDi001 detected 2 Assist LRIGs");
+            System.out.println("  Loaded WXDi001_AncientSurprise: main=" + dAssist.mainDeck.size()
+                    + ", lrig=" + dAssist.lrigDeck.size() + ", assist=" + dAssist.hasAssistLRIG);
+        }
+
+        // Also test WX26_P1_Ril
+        Path divaPath = Path.of("decks", "WX26_P1_Ril.deck");
+        if (Files.exists(divaPath)) {
+            DeckFileLoader.ParsedDeck d2 = DeckFileLoader.loadDeck(divaPath);
+            assertTrue(d2.mainDeck.size() == 40, "WX26_P1_Ril main deck size = 40");
+            assertTrue(d2.lrigDeck.size() >= 10, "WX26_P1_Ril lrig deck size >= 10");
+            System.out.println("  Loaded WX26_P1_Ril: main=" + d2.mainDeck.size()
+                    + ", lrig=" + d2.lrigDeck.size() + ", assist=" + d2.hasAssistLRIG);
+        }
+
+        // Regression: WX26_P1_Ril+Mel.deck (Unlimited Grow! deck: Mel has Assist Lv1/Lv2 + Center Lv3,
+        // while Ril has Center Lv1/Lv2/Lv3 -> Ril Lv0 MUST be chosen as Center LRIG, NOT Mel Lv0!)
+        Path rilMelPath = Path.of("decks", "WX26_P1_Ril+Mel.deck");
+        if (Files.exists(rilMelPath)) {
+            DeckFileLoader.ParsedDeck dRilMel = DeckFileLoader.loadDeck(rilMelPath);
+            assertEquals(40, dRilMel.mainDeck.size(), "WX26_P1_Ril+Mel main deck size = 40");
+            assertEquals(12, dRilMel.lrigDeck.size(), "WX26_P1_Ril+Mel lrig deck size = 12");
+            assertTrue(dRilMel.hasAssistLRIG, "WX26_P1_Ril+Mel detected 2 Assist LRIGs");
+            assertEquals("WX26-P1-015", dRilMel.lrigDeck.get(0), "WX26_P1_Ril+Mel Center Lv0 = Ril (WX26-P1-015)");
+            assertTrue(
+                    ("WX26-P1-027".equals(dRilMel.lrigDeck.get(1)) && "WXDi-P05-020".equals(dRilMel.lrigDeck.get(2)))
+                            || ("WXDi-P05-020".equals(dRilMel.lrigDeck.get(1)) && "WX26-P1-027".equals(dRilMel.lrigDeck.get(2))),
+                    "WX26_P1_Ril+Mel Assist Lv0s = Mel + Yukayuka, got: " + dRilMel.lrigDeck.get(1) + ", " + dRilMel.lrigDeck.get(2));
+            AuthoritativeGameState rmState = new AuthoritativeGameState(dRilMel, dRilMel, 0, 77L);
+            AuthoritativeGameState.CardRecord lv1 = rmState.findLevel1CenterLrig(0);
+            assertTrue(lv1 != null && "WX26-P1-016".equals(lv1.imageSet),
+                    "WX26_P1_Ril+Mel auto Lv1 grow = Ril Lv1 (WX26-P1-016), got: " + (lv1 != null ? lv1.imageSet : "null"));
+            System.out.println("  Loaded WX26_P1_Ril+Mel: center=" + dRilMel.lrigDeck.get(0)
+                    + ", assists=[" + dRilMel.lrigDeck.get(1) + ", " + dRilMel.lrigDeck.get(2) + "], lv1=" + lv1.imageSet);
+        }
+        System.out.println("[PASS] testDeckLoading");
+    }
+
+    private static void testAuthoritativeGameState() throws Exception {
+        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(Path.of("decks", "WDK01_RedDoping.deck"));
+        DeckFileLoader.ParsedDeck d2 = DeckFileLoader.loadDeck(Path.of("decks", "WDK02_BlueCatharsis.deck"));
+        AuthoritativeGameState st = new AuthoritativeGameState(d1, d2, AuthoritativeGameState.ROLE_HOST, 12345L);
+
+        List<String> hostLrig = st.buildOpenLRIGArgs(AuthoritativeGameState.ROLE_HOST);
+        List<String> guestLrig = st.buildOpenLRIGArgs(AuthoritativeGameState.ROLE_GUEST);
+        assertEquals("1", hostLrig.get(0), "OpenLRIG orderId = 1");
+        assertEquals("10", hostLrig.get(1), "Host sees 10 opponent LRIGs");
+        assertTrue(hostLrig.get(2).startsWith("1~"), "Host Center LRIG has positive ID");
+        assertTrue(guestLrig.get(2).startsWith("-1~"), "Guest Center LRIG has negative ID");
+        assertEquals("0", hostLrig.get(hostLrig.size() - 1), "Starting player is HOST (0)");
+
+        List<String> hostHand = st.buildOpenHandArgs(AuthoritativeGameState.ROLE_HOST);
+        List<String> guestHand = st.buildOpenHandArgs(AuthoritativeGameState.ROLE_GUEST);
+        assertEquals(6, hostHand.size(), "OpenHand has orderId + 5 cards");
+        assertEquals(6, guestHand.size(), "Guest OpenHand has orderId + 5 cards");
+        assertEquals(35, st.getPlayer(0).mainDeck.size(), "35 cards remain in Host deck after opening hand");
+
+        // Mulligan 0 cards for Host, 2 cards for Guest
+        int gCard1 = st.getPlayer(1).hand.get(0).id;
+        int gCard2 = st.getPlayer(1).hand.get(1).id;
+        List<String>[] mullRes = st.resolveMulligan(Collections.emptyList(), Arrays.asList(gCard1, gCard2));
+        assertTrue(mullRes[0].size() >= 4, "Host SELCX has >= 4 args even with 0 mulliganed");
+        assertEquals("2", mullRes[0].get(1), "Host sees Guest mulliganed 2 cards");
+        assertEquals("0", mullRes[1].get(1), "Guest sees Host mulliganed 0 cards");
+        assertEquals(5, mullRes[1].size(), "Guest SELCX has 3 header args + 2 replacement cards");
+        assertEquals(7, st.getPlayer(0).lifeCloth.size(), "Host dealt 7 Life Cloth");
+        assertEquals(7, st.getPlayer(1).lifeCloth.size(), "Guest dealt 7 Life Cloth");
+        assertEquals(28, st.getPlayer(0).mainDeck.size(), "28 cards remain in Host deck after Life Cloth");
+
+        // Test expandTokenForOpponent on a card in Host's hand
+        int hCard = st.getPlayer(0).hand.get(0).id;
+        String expanded = st.expandTokenForOpponent(String.valueOf(hCard));
+        assertTrue(expanded.endsWith("~H"), "Hand card expands with ~H for opponent: " + expanded);
+
+        System.out.println("[PASS] testAuthoritativeGameState");
+    }
+
+    private static void testBytecodePatcher() throws Exception {
+        ClassPatcher patcher = new ClassPatcher();
+        String[] targets = {
+                "open/batoru/networking/connection/ConnectionAttempt",
+                "open/batoru/networking/NetworkReceiver",
+                "open/batoru/Log",
+                "open/batoru/ui/WindowController",
+                "open/batoru/Main",
+                "open/batoru/core/gameplay/GameAction",
+                "open/batoru/core/gameplay/ActionQueue",
+                "open/batoru/core/gameplay/actions/ActionShuffleDeck",
+                "open/batoru/core/gameplay/actions/ActionRequestInfoDeck",
+                "open/batoru/core/gameplay/actions/ActionManualGrow",
+                "open/batoru/core/gameplay/actions/ActionAttach",
+                "open/batoru/core/gameplay/CardIndex",
+                "open/batoru/data/ability/CardAbilities"
+        };
+
+        try (ZipFile zf = new ZipFile("OpenBatoru.jar")) {
+            for (String internal : targets) {
+                ZipEntry ze = zf.getEntry(internal + ".class");
+                assertTrue(ze != null, "Class exists in JAR: " + internal);
+                byte[] orig;
+                try (InputStream is = zf.getInputStream(ze)) {
+                    orig = is.readAllBytes();
+                }
+                byte[] patched = patcher.transform(OfflineProtocolTest.class.getClassLoader(), internal, null, null, orig);
+                assertTrue(patched != null && patched.length > 0, "Transformed class produced bytes: " + internal);
+
+                // Parse back with ASM ClassReader to ensure valid classfile structure
+                ClassReader cr = new ClassReader(patched);
+                assertEquals(internal, cr.getClassName(), "Patched class name preserved: " + internal);
+
+                if (internal.endsWith("ConnectionAttempt") || internal.endsWith("NetworkReceiver")) {
+                    final boolean[] foundOrig = {false};
+                    final boolean[] foundLocal = {false};
+                    cr.accept(new jdk.internal.org.objectweb.asm.ClassVisitor(jdk.internal.org.objectweb.asm.Opcodes.ASM9) {
+                        @Override
+                        public jdk.internal.org.objectweb.asm.MethodVisitor visitMethod(int a, String n, String d, String s, String[] e) {
+                            return new jdk.internal.org.objectweb.asm.MethodVisitor(jdk.internal.org.objectweb.asm.Opcodes.ASM9) {
+                                @Override
+                                public void visitLdcInsn(Object value) {
+                                    if (OfflineConfig.ORIG_HOST_IP.equals(value)) foundOrig[0] = true;
+                                    if ("127.0.0.1".equals(value)) foundLocal[0] = true;
+                                }
+                            };
+                        }
+                    }, 0);
+                    assertTrue(!foundOrig[0], "No LDC instruction loads original IP in " + internal);
+                    assertTrue(foundLocal[0], "LDC 127.0.0.1 injected into " + internal);
+                }
+            }
+        }
+        System.out.println("[PASS] testBytecodePatcher (all 11 classes verified)");
+    }
+
+    private static void testLiveUdpGameSession() throws Exception {
+        int testGamePort = 42150;
+        int testMetaPort = 42151;
+        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(Path.of("decks", "WDK01_RedDoping.deck"));
+        DeckFileLoader.ParsedDeck d2 = DeckFileLoader.loadDeck(Path.of("decks", "WDK02_BlueCatharsis.deck"));
+        AuthoritativeGameState st = new AuthoritativeGameState(d1, d2, AuthoritativeGameState.ROLE_HOST, 999L);
+
+        GameSession session = new GameSession(testGamePort, testMetaPort, st);
+        session.start();
+
+        InetAddress localhost = InetAddress.getByName("127.0.0.1");
+        try (DatagramSocket hostSock = new DatagramSocket();
+             DatagramSocket guestSock = new DatagramSocket()) {
+            hostSock.setSoTimeout(2000);
+            guestSock.setSoTimeout(2000);
+
+            // 1. Both connect
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacket("C", GameSession.HOST_KEY));
+            assertEquals("CX", recv(hostSock).getPacketDataToken(), "Host received CX");
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacket("C", GameSession.GUEST_KEY));
+            assertEquals("CX", recv(guestSock).getPacketDataToken(), "Guest received CX");
+
+            // 2. Heartbeat
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("0", GameSession.HOST_KEY, "123456"));
+            PacketParser hb = recv(hostSock);
+            assertEquals("0X", hb.getPacketDataToken(), "Heartbeat 0X");
+            assertEquals("123456", hb.getDataArgument(0), "Heartbeat timestamp echoed");
+
+            // 3. Order 1 (ActionOpenLRIG)
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1", "ActionOpenLRIG"));
+            PacketParser rqx1H = recv(hostSock);
+            assertTrue(rqx1H.isChecksumCorrect(), "RQX$1 Host checksum valid");
+            assertEquals("RQX", rqx1H.getPacketDataToken(), "RQX$1 Host token");
+
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1", "ActionOpenLRIG"));
+            PacketParser rqx1G = recv(guestSock);
+            assertEquals("RQX", rqx1G.getPacketDataToken(), "RQX$1 Guest token");
+
+            // 4. Order 2 (ActionOpenHand)
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "2", "ActionOpenHand"));
+            PacketParser rqx2H = recv(hostSock);
+            assertEquals(6, rqx2H.getDataArgsNum(), "Host opening hand = 5 cards");
+
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "2", "ActionOpenHand"));
+            PacketParser rqx2G = recv(guestSock);
+            assertEquals(6, rqx2G.getDataArgsNum(), "Guest opening hand = 5 cards");
+
+            // 5. Order 3 (Mulligan with META|MOVE racing ahead of SELC — regression test!)
+            int hMull1 = st.getPlayer(0).hand.get(0).id;
+            int gMull1 = st.getPlayer(1).hand.get(0).id;
+            int gMull2 = st.getPlayer(1).hand.get(1).id;
+            send(hostSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "MOVE", String.valueOf(hMull1), "H", "D"));
+            send(guestSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "MOVE", String.valueOf(gMull1), "H", "D"));
+            send(guestSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "MOVE", String.valueOf(gMull2), "H", "D"));
+            Thread.sleep(40);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("SELC", GameSession.HOST_KEY, "3", String.valueOf(hMull1)));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("SELC", GameSession.GUEST_KEY, "3", String.valueOf(gMull1), String.valueOf(gMull2)));
+            PacketParser selcxH = recv(hostSock);
+            PacketParser selcxG = recv(guestSock);
+            assertEquals("SELCX", selcxH.getPacketDataToken(), "Host SELCX$3");
+            assertEquals("SELCX", selcxG.getPacketDataToken(), "Guest SELCX$3");
+            assertEquals("2", selcxH.getDataArgument(1), "Host sees Guest mulliganed 2");
+            assertEquals("1", selcxG.getDataArgument(1), "Guest sees Host mulliganed 1");
+            assertEquals(4, selcxH.getDataArgsNum(), "Host gets 1 replacement card even after META|MOVE");
+            assertTrue(selcxH.getDataArgument(3).contains("~"), "Host replacement card is real id~img: " + selcxH.getDataArgument(3));
+            assertEquals(5, selcxG.getDataArgsNum(), "Guest gets 2 replacement cards even after META|MOVE");
+            assertTrue(selcxG.getDataArgument(3).contains("~") && selcxG.getDataArgument(4).contains("~"), "Guest replacement cards are real id~img");
+
+            // 6. Order 5 (ActionDraw - Turn 1 = 1 card for HOST)
+            send(hostSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "5", "ActionDraw", "tp=0", "tc=1"));
+            Thread.sleep(30);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "5", "ActionDraw"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "5", "ActionDraw"));
+            PacketParser drawH = recv(hostSock);
+            PacketParser drawG = recv(guestSock);
+            assertEquals(2, drawH.getDataArgsNum(), "Host drew 1 revealed card on turn 1");
+            assertEquals("~1", drawG.getDataArgument(1), "Guest sees ~1 hidden draw for Host");
+
+            // 7. Order 8 (Paired Manual Ener Charge: Guest asks RQ$8 first, then Host sends SELC$8)
+            int hostHandCardId = st.getPlayer(0).hand.get(0).id;
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "8", "ActionEnerCharge"));
+            Thread.sleep(30);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("SELC", GameSession.HOST_KEY, "8", String.valueOf(hostHandCardId)));
+            PacketParser enerAckH = recv(hostSock);
+            PacketParser enerRqxG = recv(guestSock);
+            assertEquals("SELCX", enerAckH.getPacketDataToken(), "Host gets SELCX$8");
+            assertEquals("!1", enerAckH.getDataArgument(1), "Host SELCX$8 = !1");
+            assertEquals("RQX", enerRqxG.getPacketDataToken(), "Guest waiting RQ$8 resolved");
+            assertTrue(enerRqxG.getDataArgument(1).endsWith("~H"), "Guest receives expanded hand card: " + enerRqxG.getDataArgument(1));
+
+            // 7b. Order 12 (Turn 1 automatic 0-cost Grow: BOTH Host and Guest send RQ$12|ActionGrow)
+            send(hostSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "12", "ActionGrow", "tp=0", "tc=1"));
+            Thread.sleep(30);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "12", "ActionGrow"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "12", "ActionGrow"));
+            PacketParser growH = recv(hostSock);
+            PacketParser growG = recv(guestSock);
+            assertEquals("RQX", growH.getPacketDataToken(), "Host auto-grow RQX$12");
+            assertEquals("RQX", growG.getPacketDataToken(), "Guest auto-grow RQX$12");
+            assertTrue(growG.getDataArgument(1).endsWith("~DL"), "Opponent receives revealed Lv1 LRIG from ~DL: " + growG.getDataArgument(1));
+
+            // 8. Order 15 (Free Action SIGNI -> Host expects SELZX, Guest receives SIGNI with ~H and slot untouched)
+            int hostSigniId = st.getPlayer(0).hand.get(1).id;
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("SIGNI", GameSession.HOST_KEY, "15", String.valueOf(hostSigniId), "2"));
+            PacketParser signiAckH = recv(hostSock);
+            PacketParser signiPushG = recv(guestSock);
+            assertEquals("SELZX", signiAckH.getPacketDataToken(), "Host gets SELZX for SIGNI");
+            assertEquals("SIGNI", signiPushG.getPacketDataToken(), "Guest gets SIGNI push");
+            assertTrue(signiPushG.getDataArgument(1).endsWith("~H"), "SIGNI card expanded with ~H");
+            assertEquals("2", signiPushG.getDataArgument(2), "SIGNI slot index 2 NOT expanded as cardId!");
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RRX", GameSession.GUEST_KEY, "15"));
+
+            // 9. Order 16 (PASS -> Host gets PASSX, Guest gets PASS)
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("PASS", GameSession.HOST_KEY, "16"));
+            PacketParser passAckH = recv(hostSock);
+            PacketParser passPushG = recv(guestSock);
+            assertEquals("PASSX", passAckH.getPacketDataToken(), "Host gets PASSX");
+            assertEquals("PASS", passPushG.getPacketDataToken(), "Guest gets PASS");
+            assertEquals("!1", passPushG.getDataArgument(1), "Guest PASS arg[1] = !1");
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RRX", GameSession.GUEST_KEY, "16"));
+
+            // 10. Regression test for WX26-P1-103: Reveal top of deck (Order 107) -> EnerCharge(1) (Order 108)
+            // Must move the SAME revealed card (plain id) into Ener, NOT pop a new card from deck!
+            int topDeckIdBefore = st.getPlayer(1).mainDeck.peekFirst().id;
+            send(guestSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "107", "ActionReveal", "tp=1", "tc=2", "hint=REVEAL;1;D;TOP"));
+            Thread.sleep(30);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "107", "ActionReveal"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "107", "ActionReveal"));
+            PacketParser revG = recv(guestSock);
+            PacketParser revH = recv(hostSock);
+            assertTrue(revG.getDataArgument(1).startsWith(topDeckIdBefore + "~") && revG.getDataArgument(1).endsWith("~D"), "Reveal popped top deck card: " + revG.getDataArgument(1));
+            assertEquals(revG.getDataArgument(1), revH.getDataArgument(1), "Both see same revealed card");
+
+            send(guestSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "108", "ActionEnerCharge", "tp=1", "tc=2", "hint=ENER_CHARGE;1;D;TOP;1"));
+            Thread.sleep(30);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "108", "ActionEnerCharge"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "108", "ActionEnerCharge"));
+            PacketParser ecG = recv(guestSock);
+            PacketParser ecH = recv(hostSock);
+            assertEquals(String.valueOf(topDeckIdBefore), ecG.getDataArgument(1), "EnerCharge takes the revealed card (plain id) instead of a new deck card!");
+            assertEquals(String.valueOf(topDeckIdBefore), ecH.getDataArgument(1), "Opponent also moves the revealed card into Ener!");
+
+            // 11. Regression test for Manual Grow with Ener cost (Order 98: Guest sends GROW_NEXT + PAY|-32|R, Host asks RQ|ActionGrow)
+            AuthoritativeGameState.CardRecord guestLv2 = st.findNextCenterLrig(1);
+            assertTrue(guestLv2 != null, "Guest has a next Center LRIG in DL");
+            send(guestSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "GROW_NEXT", "98", String.valueOf(guestLv2.id)));
+            Thread.sleep(30);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "98", "ActionGrow"));
+            Thread.sleep(30);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("PAY", GameSession.GUEST_KEY, "98", "-32", "R"));
+            PacketParser payAckG = recv(guestSock);
+            PacketParser growRqxH = recv(hostSock);
+            assertEquals("PAYX", payAckG.getPacketDataToken(), "Guest gets PAYX$98");
+            assertEquals("RQX", growRqxH.getPacketDataToken(), "Host gets RQX$98 for ActionGrow");
+            assertTrue(growRqxH.getDataArgument(1).equals(guestLv2.fullToken("DL")), "Host RQX$98 arg[1] is next LRIG ~DL: " + growRqxH.getDataArgument(1));
+            assertEquals("-32", growRqxH.getDataArgument(2), "Host RQX$98 arg[2] is paid Ener card ID");
+            assertEquals("R", growRqxH.getDataArgument(3), "Host RQX$98 arg[3] is paid Ener color");
+
+            // 11b. Regression test for WX26-P1-098 (Code Eat Tacos): ActionAttach from DECK_MAIN
+            int attachTopId = st.getPlayer(0).mainDeck.peekFirst().id;
+            send(hostSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "130", "ActionAttach", "tp=0", "tc=2", "hint=ATTACH;0;D;TOP"));
+            Thread.sleep(30);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "130", "ActionAttach"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "130", "ActionAttach"));
+            PacketParser attH = recv(hostSock);
+            PacketParser attG = recv(guestSock);
+            assertEquals("RQX", attH.getPacketDataToken(), "Host ActionAttach RQX$130");
+            assertTrue(attH.getDataArgument(1).startsWith(attachTopId + "~") && attH.getDataArgument(1).endsWith("~D"), "ActionAttach popped top deck card: " + attH.getDataArgument(1));
+            assertEquals(attH.getDataArgument(1), attG.getDataArgument(1), "Both receive same attached card");
+
+            // 11c. Regression test for 0-target ActionManualTargetCard -> opponent ActionPlayerChoiceCard must NOT hang!
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "24", "ActionPlayerChoiceCard"));
+            Thread.sleep(30);
+            send(hostSock, localhost, testMetaPort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "MANUAL_DONE", "24", "ActionManualTargetCard"));
+            PacketParser emptyChoiceG = recv(guestSock);
+            assertEquals("RQX", emptyChoiceG.getPacketDataToken(), "Opponent receives RQX$24 on 0-target ActionManualTargetCard");
+            assertEquals(2, emptyChoiceG.getDataArgsNum(), "RQX$24 has 2 args (orderId + empty)");
+            assertEquals("", emptyChoiceG.getDataArgument(1), "RQX$24 arg[1] is empty string");
+
+            // 11d. Regression test for WX26-P1-069 look(5) with ZERO sleep between META and RQ (unified FIFO gamePort!)
+            int hostDeckSizeBefore = st.getPlayer(0).mainDeck.size();
+            for (int k = 0; k < 5; k++) {
+                int ord = 200 + k;
+                // Send META and RQ back-to-back on the SAME gamePort with ZERO sleep!
+                send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", String.valueOf(ord), "ActionLook", "tp=1", "tc=2", "hint=LOOK;1;D;TOP;1"));
+                send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, String.valueOf(ord), "ActionLook"));
+                send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, String.valueOf(ord), "ActionLook"));
+                PacketParser lookG = recv(guestSock);
+                PacketParser lookH = recv(hostSock);
+                assertTrue(lookG.getDataArgument(1).startsWith("-") && lookG.getDataArgument(1).endsWith("~D"),
+                        "Guest look(" + k + ") sees own negative card ID: " + lookG.getDataArgument(1));
+                assertEquals("1~D", lookH.getDataArgument(1), "Host sees hidden 1~D for Guest look(" + k + ")");
+            }
+            assertEquals(hostDeckSizeBefore, st.getPlayer(0).mainDeck.size(), "Host deck untouched by Guest look(5)!");
+
+            // 11e. Regression test for WX26-P1-018 (Honest): SEARCH from DECK_LRIG -> SEARCHX + RQX(~DL) for ActionPlayerChoiceCard
+            int hostLrigCard1 = st.getPlayer(0).lrigDeckOrdered.get(5).id;
+            int hostLrigCard2 = st.getPlayer(0).lrigDeckOrdered.get(6).id;
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "353", "ActionPlayerChoiceCard"));
+            Thread.sleep(20);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("SEARCH", GameSession.HOST_KEY, "353", String.valueOf(hostLrigCard1), String.valueOf(hostLrigCard2)));
+            PacketParser searchAckH = recv(hostSock);
+            PacketParser searchRqxG = recv(guestSock);
+            assertEquals("SEARCHX", searchAckH.getPacketDataToken(), "Host gets SEARCHX$353");
+            assertEquals("RQX", searchRqxG.getPacketDataToken(), "Guest gets RQX$353 for Honest");
+            assertTrue(searchRqxG.getDataArgument(1).endsWith("~DL"), "Honest card 1 expanded with ~DL: " + searchRqxG.getDataArgument(1));
+            assertTrue(searchRqxG.getDataArgument(2).endsWith("~DL"), "Honest card 2 expanded with ~DL: " + searchRqxG.getDataArgument(2));
+
+            // 11f. Regression test for Assist LRIG Grow (ACTLRIG + PAY -> opponent receives GROW, NOT ACTLRIG!)
+            // Use Guest's LRIG card (index 3 in WDK02 is a Level 1/2/3 LRIG; isLRIG returns true for both LRIG & LRIG_ASSIST)
+            AuthoritativeGameState.CardRecord guestAssistCand = st.getPlayer(1).lrigDeckOrdered.get(3);
+            guestAssistCand.zone = "DL";
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("ACTLRIG", GameSession.GUEST_KEY, "360", String.valueOf(guestAssistCand.id)));
+            PacketParser actLrigAckG = recv(guestSock);
+            assertEquals("ACTLRIGX", actLrigAckG.getPacketDataToken(), "Guest gets ACTLRIGX$360");
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("PAY", GameSession.GUEST_KEY, "360", "-35", "G"));
+            PacketParser payAckG1 = recv(guestSock);
+            PacketParser growPushH = recv(hostSock);
+            assertEquals("PAYX", payAckG1.getPacketDataToken(), "Guest gets PAYX$360");
+            assertEquals("GROW", growPushH.getPacketDataToken(), "Host gets GROW$360 push (NOT ACTLRIG!)");
+            assertEquals("360", growPushH.getDataArgument(0), "Host GROW$360 orderId");
+            assertTrue(growPushH.getDataArgument(1).equals(guestAssistCand.fullToken("DL")), "Host GROW$360 arg[1] is ~DL: " + growPushH.getDataArgument(1));
+            assertEquals("-35", growPushH.getDataArgument(2), "Host GROW$360 arg[2] is paid Ener ID");
+            assertEquals("G", growPushH.getDataArgument(3), "Host GROW$360 arg[3] is paid Ener color");
+
+            // Cancelled Assist LRIG Grow (ACTLRIG + PAY|!1 -> opponent receives GROW|0)
+            AuthoritativeGameState.CardRecord guestAssistCand2 = st.getPlayer(1).lrigDeckOrdered.get(4);
+            guestAssistCand2.zone = "DL";
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("ACTLRIG", GameSession.GUEST_KEY, "361", String.valueOf(guestAssistCand2.id)));
+            PacketParser actLrigAckG2 = recv(guestSock);
+            assertEquals("ACTLRIGX", actLrigAckG2.getPacketDataToken(), "Guest gets ACTLRIGX$361");
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("PAY", GameSession.GUEST_KEY, "361", "!1"));
+            PacketParser payAckG2 = recv(guestSock);
+            PacketParser growCancelH = recv(hostSock);
+            assertEquals("PAYX", payAckG2.getPacketDataToken(), "Guest gets PAYX$361");
+            assertEquals("GROW", growCancelH.getPacketDataToken(), "Host gets GROW$361 on cancel");
+            assertEquals("0", growCancelH.getDataArgument(1), "Host GROW$361 arg[1] = 0 on cancel");
+
+            // 11g. Regression test for WX26-P1-051 (Aiyai Ribbit): Host's ability runs look(5, getOpponent())
+            // -> targetRole=1 (Guest), viewerRole=1 (Guest) so Guest sees own cards (-id~img~D) and Host sees 1~D!
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "539", "ActionLook", "tp=0", "tc=3", "hint=LOOK;1;D;TOP;1"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "539", "ActionLook"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "539", "ActionLook"));
+            PacketParser ribbitH = recv(hostSock);
+            PacketParser ribbitG = recv(guestSock);
+            assertEquals("1~D", ribbitH.getDataArgument(1), "Host sees hidden 1~D for WX26-P1-051 look(5, getOpponent())");
+            assertTrue(ribbitG.getDataArgument(1).startsWith("-") && ribbitG.getDataArgument(1).endsWith("~D"),
+                    "Guest sees own looked card for WX26-P1-051: " + ribbitG.getDataArgument(1));
+
+            // 12. Regression test for Surrender (GG -> sender gets GGX$!1|0, opponent gets GG$0|1|1)
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacket("GG", GameSession.GUEST_KEY));
+            PacketParser ggxG = recv(guestSock);
+            PacketParser ggH = recv(hostSock);
+            assertEquals("GGX", ggxG.getPacketDataToken(), "Surrendering player gets GGX");
+            assertEquals("!1", ggxG.getDataArgument(0), "GGX arg[0] MUST be !1 so OverlayGameControls shows Lose screen!");
+            assertTrue(ggxG.getDataArgsNum() >= 2, "GGX has >= 2 args");
+            assertEquals("GG", ggH.getPacketDataToken(), "Opponent gets GG push");
+        } finally {
+            session.stop();
+        }
+        System.out.println("[PASS] testLiveUdpGameSession");
+    }
+
+    private static void send(DatagramSocket sock, InetAddress addr, int port, String wire) throws Exception {
+        byte[] b = wire.getBytes(StandardCharsets.UTF_8);
+        sock.send(new DatagramPacket(b, b.length, addr, port));
+    }
+
+    private static PacketParser recv(DatagramSocket sock) throws Exception {
+        byte[] buf = new byte[4096];
+        DatagramPacket dp = new DatagramPacket(buf, buf.length);
+        sock.receive(dp);
+        String raw = new String(dp.getData(), 0, dp.getLength(), StandardCharsets.UTF_8);
+        return new PacketParser(raw);
+    }
+}
