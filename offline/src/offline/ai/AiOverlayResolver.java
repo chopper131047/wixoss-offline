@@ -10,6 +10,7 @@ import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
 import offline.ai.AiDecisionProvider.AiCardOption;
+import offline.ai.AiDecisionProvider.AiCatalogOption;
 import offline.ai.AiDecisionProvider.AiPromptContext;
 import offline.ai.AiDecisionProvider.AiZoneOption;
 import offline.ai.AiDecisionProvider.PromptKind;
@@ -288,7 +289,8 @@ public final class AiOverlayResolver {
     private boolean handleYesNoWindow(OverlayWindowChoice w, AiBoardSnapshot state, String title, String desc) {
         String effectiveDesc = (desc != null && !desc.isEmpty()) ? desc : extractNodeText(w.getContentNode());
         PromptKind kind = (state != null && state.guardStep) ? PromptKind.GUARD_YES_NO : PromptKind.CHOICE_YES_NO;
-        AiPromptContext ctx = new AiPromptContext(kind, title, effectiveDesc, null, true);
+        boolean costRed = (kind != PromptKind.GUARD_YES_NO) && looksLikeCostReductionPrompt(title, effectiveDesc, w.getAlias());
+        AiPromptContext ctx = new AiPromptContext(kind, title, effectiveDesc, null, true, costRed);
         boolean yes = provider.chooseYesNo(state, ctx);
         Button btnYes = getField(w, "buttonYes", Button.class);
         Button btnNo = getField(w, "buttonNo", Button.class);
@@ -338,7 +340,10 @@ public final class AiOverlayResolver {
         List<Integer> payable = w.getDataPayableCostLists();
         boolean canSkip = w.getConfirmButton() != null && !w.getConfirmButton().isDisabled() && w.getConfirmButton().isVisible();
         PromptKind kind = (state != null && state.guardStep) ? PromptKind.GUARD_COST : PromptKind.CHOICE_COST;
-        AiPromptContext ctx = new AiPromptContext(kind, title, desc, null, canSkip);
+        String effectiveDesc = (desc != null && !desc.isEmpty()) ? desc : extractNodeText(w.getContentNode());
+        boolean costRed = canSkip && (kind != PromptKind.GUARD_COST)
+                && looksLikeCostReductionPrompt(title, effectiveDesc, w.getAlias());
+        AiPromptContext ctx = new AiPromptContext(kind, title, effectiveDesc, null, canSkip, costRed);
 
         int chosenId = provider.chooseCostIndex(state, ctx, payable != null ? payable : Collections.emptyList(), canSkip);
         if (chosenId >= 0 && w.getOnCostChosenHandler() != null) {
@@ -450,22 +455,36 @@ public final class AiOverlayResolver {
         int minPicks = minObj != null ? Math.max(1, minObj) : 1;
         if (list == null || list.isEmpty()) return fireConfirmIfEnabled(w, "CardCatalog(empty)");
 
-        List<String> imgSets = new ArrayList<>(list.size());
+        List<AiCatalogOption> catalogOpts = new ArrayList<>(list.size());
         for (Card c : list) {
             if (c != null && c.getImageSets() != null) {
-                imgSets.add(c.getImageSets().getPrimaryImageSet());
+                String primarySet = c.getImageSets().getPrimaryImageSet();
+                String name = c.getName() != null ? c.getName() : "";
+                String rawDesc = c.getDescription() != null ? c.getDescription() : "";
+                String cleanDesc = c.getCleanDescription() != null ? c.getCleanDescription() : "";
+                String combinedDesc = rawDesc.isEmpty() ? cleanDesc : rawDesc;
+                double pwr = c.getPower() != null ? c.getPower() : 0.0;
+                catalogOpts.add(new AiCatalogOption(catalogOpts.size(), primarySet, name, combinedDesc, c.getLevel(), pwr));
             }
         }
         AiPromptContext ctx = new AiPromptContext(PromptKind.CATALOG_CRAFT, title, desc, null, false);
-        List<Integer> chosen = provider.chooseCatalogIndices(state, ctx, imgSets, minPicks);
+        List<Integer> chosen = provider.chooseCatalogOptions(state, ctx, catalogOpts, minPicks);
         List<String> fakeArgs = new ArrayList<>();
+        List<String> chosenNames = new ArrayList<>();
         for (int idx : chosen) {
-            if (idx >= 0 && idx < imgSets.size()) {
-                fakeArgs.add(imgSets.get(idx));
+            if (idx >= 0 && idx < catalogOpts.size()) {
+                AiCatalogOption opt = catalogOpts.get(idx);
+                fakeArgs.add(opt.imageSet);
+                chosenNames.add(opt.imageSet + (opt.name.isEmpty() ? "" : " (" + opt.name + ")"));
             }
         }
-        if (fakeArgs.isEmpty() && !imgSets.isEmpty()) fakeArgs.add(imgSets.get(0));
-        log("CardCatalog -> " + fakeArgs);
+        if (fakeArgs.isEmpty() && !catalogOpts.isEmpty()) {
+            AiCatalogOption first = catalogOpts.get(0);
+            fakeArgs.add(first.imageSet);
+            chosenNames.add(first.imageSet);
+        }
+        AiStateSerializer.clearPendingAttachTarget();
+        log("CardCatalog -> " + chosenNames);
         w.forceFakeChoice(fakeArgs);
         return true;
     }
@@ -519,15 +538,24 @@ public final class AiOverlayResolver {
         // Mode 1: REORDER_AT_ONCE=1 -> Confirm button is visible & enabled
         if (fireConfirmIfEnabled(w, "EffectReorder")) return true;
 
-        // Mode 2: REORDER_AT_ONCE=0 (default) -> Confirm button is hidden; clicking an effect HBox picks it to resolve next
+        // Mode 2: REORDER_AT_ONCE=0 (default) -> Confirm button is hidden; pick highest-priority effect HBox
         VBox scrollContent = getField(w, "scrollContent", VBox.class);
         if (scrollContent != null) {
+            Node bestChild = null;
+            double bestScore = Double.NEGATIVE_INFINITY;
             for (Node child : scrollContent.getChildren()) {
                 if (child != null && child.getOnMouseClicked() != null) {
-                    log("EffectReorder -> clicking first effect entry");
-                    fireClick(child);
-                    return true;
+                    double s = AiBoardEvaluator.scoreReorderEntry(extractNodeText(child));
+                    if (s > bestScore) {
+                        bestScore = s;
+                        bestChild = child;
+                    }
                 }
+            }
+            if (bestChild != null) {
+                log("EffectReorder -> clicking best effect entry (score=" + (int) bestScore + ")");
+                fireClick(bestChild);
+                return true;
             }
         }
         // Fallback: fire hidden confirm button directly if enabled (keeps current order)
@@ -595,12 +623,18 @@ public final class AiOverlayResolver {
 
             List<FieldZoneEnerGroup> groups = getField(w, "listEnerGroups", List.class);
             if (enerPicker != null && groups != null && !groups.isEmpty()) {
-                // Sort ener groups: prefer paying surplus colors (not Center LRIG color unless needed)
+                // Sort ener groups: pay Colorless first (0), surplus non-LRIG colors (1), LRIG color (2),
+                // and protect critical colors needed for next Center LRIG Grow last (3)!
                 CardColor lrigColor = AiBoardEvaluator.parseColor(state.ownLrigColor);
                 List<FieldZoneEnerGroup> ordered = new ArrayList<>(groups);
                 ordered.sort(Comparator.comparingInt(g -> {
                     CardColor c = getPrimaryEnerGroupColor(g);
                     if (c == CardColor.COLORLESS) return 0;
+                    if (!isGrow && state != null && state.nextGrowColorNeeds != null) {
+                        int need = state.nextGrowColorNeeds.getOrDefault(c, 0);
+                        int have = state.ownEnerByColor.getOrDefault(c, 0);
+                        if (need > 0 && have <= need) return 3;
+                    }
                     if (c != lrigColor) return 1;
                     return 2;
                 }));
@@ -709,8 +743,9 @@ public final class AiOverlayResolver {
             validOpts.add(AiStateSerializer.toCardOption(i, c3d, c3d.getCardIndex()));
         }
 
-        PromptKind kind = inferPromptKind(title, desc, PromptKind.SEARCH_DECK);
-        AiPromptContext ctx = new AiPromptContext(kind, title, desc, inferTargetHint(title, desc), minPicks == 0);
+        PromptKind kind = refinePromptKind(inferPromptKind(title, desc, PromptKind.SEARCH_DECK), validOpts);
+        TargetHint hint = refineTargetHint(inferTargetHint(title, desc), title, desc, validOpts);
+        AiPromptContext ctx = new AiPromptContext(kind, title, desc, hint, minPicks == 0);
         List<Integer> chosen = adjustForChoiceLogic(
                 provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
                 validCards.size(), minPicks, maxPicks, choiceLogic);
@@ -721,6 +756,7 @@ public final class AiOverlayResolver {
         for (int idx : chosen) {
             if (idx >= 0 && idx < validCards.size()) {
                 chosenCards.add(validCards.get(idx));
+                recordAttachTargetIfOwnSigni(state, hint, validOpts.get(idx));
             }
         }
 
@@ -730,6 +766,7 @@ public final class AiOverlayResolver {
                 Card3D entryCard = getCardEntryCard(n);
                 if (entryCard != null && chosenCards.contains(entryCard) && !w.getPickedList().contains(entryCard)) {
                     fireClick(n);
+                    recordDefenseTargetIfOpponentCard(state, entryCard);
                 }
             }
         } else if (w.getPicker() != null) {
@@ -737,6 +774,7 @@ public final class AiOverlayResolver {
                 if (!w.isVisible() || w.isLocked()) return true;
                 if (!w.getPicker().getPickedList().contains(c3d)) {
                     w.getPicker().pick(c3d);
+                    recordDefenseTargetIfOpponentCard(state, c3d);
                 }
             }
         }
@@ -820,8 +858,9 @@ public final class AiOverlayResolver {
             validOpts.add(AiStateSerializer.toCardOption(i, c3d, c3d.getCardIndex()));
         }
 
-        PromptKind kind = inferPromptKind(title, desc, PromptKind.TARGET_CARD);
-        AiPromptContext ctx = new AiPromptContext(kind, title, desc, inferTargetHint(title, desc), minPicks == 0);
+        PromptKind kind = refinePromptKind(inferPromptKind(title, desc, PromptKind.TARGET_CARD), validOpts);
+        TargetHint hint = refineTargetHint(inferTargetHint(title, desc), title, desc, validOpts);
+        AiPromptContext ctx = new AiPromptContext(kind, title, desc, hint, minPicks == 0);
         List<Integer> chosen = adjustForChoiceLogic(
                 provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
                 validCards.size(), minPicks, maxPicks, choiceLogic);
@@ -834,6 +873,8 @@ public final class AiOverlayResolver {
                 Card3D c3d = validCards.get(idx);
                 if (!picker.getPickedList().contains(c3d)) {
                     picker.pick(c3d);
+                    recordDefenseTargetIfOpponent(state, validOpts.get(idx), c3d);
+                    recordAttachTargetIfOwnSigni(state, hint, validOpts.get(idx));
                 }
             }
         }
@@ -1131,28 +1172,141 @@ public final class AiOverlayResolver {
         }
     }
 
+    private static void recordDefenseTargetIfOpponent(AiBoardSnapshot state, AiCardOption opt, Card3D c3d) {
+        if (state == null || opt == null || opt.isOwnCard) return;
+        if (!state.ownTurn || state.phase == open.batoru.core.gameplay.GameConst.GamePhase.ATTACK_DEF) {
+            if (c3d != null && c3d.getCardIndex() != null) {
+                AiStateSerializer.recordNeutralizedOppCard(state.turnCount, c3d.getCardIndex().getId());
+            }
+        }
+    }
+
+    private static void recordDefenseTargetIfOpponentCard(AiBoardSnapshot state, Card3D c3d) {
+        if (state == null || c3d == null || c3d.getCardIndex() == null) return;
+        if (!state.ownTurn || state.phase == open.batoru.core.gameplay.GameConst.GamePhase.ATTACK_DEF) {
+            AiCardOption opt = AiStateSerializer.toCardOption(0, c3d, c3d.getCardIndex());
+            if (!opt.isOwnCard) {
+                AiStateSerializer.recordNeutralizedOppCard(state.turnCount, c3d.getCardIndex().getId());
+            }
+        }
+    }
+
+    private static void recordAttachTargetIfOwnSigni(AiBoardSnapshot state, TargetHint hint, AiCardOption opt) {
+        if (hint != TargetHint.ATTACH || opt == null || !opt.isOwnCard) return;
+        if (opt.location == open.batoru.core.gameplay.GameConst.CardLocation.SIGNI_LEFT
+                || opt.location == open.batoru.core.gameplay.GameConst.CardLocation.SIGNI_CENTER
+                || opt.location == open.batoru.core.gameplay.GameConst.CardLocation.SIGNI_RIGHT) {
+            AiStateSerializer.recordPendingAttachTarget(state, opt);
+        } else {
+            // Step 2 (choosing the Acce card itself from LRIG Deck / Deck / Hand / Trash) completed
+            AiStateSerializer.clearPendingAttachTarget();
+        }
+    }
+
     private static PromptKind inferPromptKind(String title, String desc, PromptKind fallback) {
         String combined = (title + " " + desc).toLowerCase();
         if (combined.contains("mulligan") || combined.contains("redraw") || combined.contains("replace")) return PromptKind.MULLIGAN;
         if (combined.contains("ener charge") || combined.contains("put into ener") || combined.contains("ener zone")) return PromptKind.ENER_CHARGE;
+        if (combined.contains("search") || combined.contains("look at") || combined.contains("add") && combined.contains("to your hand")) return PromptKind.SEARCH_DECK;
         if (combined.contains("discard")) return PromptKind.DISCARD;
         if (combined.contains("exceed")) return PromptKind.EXCEED;
-        if (combined.contains("search")) return PromptKind.SEARCH_DECK;
         if (combined.contains("guard")) return PromptKind.GUARD_YES_NO;
         return fallback;
     }
 
     private static TargetHint inferTargetHint(String title, String desc) {
         String s = (title + " " + desc).toLowerCase();
-        if (s.contains("banish")) return TargetHint.BANISH;
-        if (s.contains("freeze")) return TargetHint.FREEZE;
-        if (s.contains("down")) return TargetHint.DOWN;
-        if (s.contains("trash")) return TargetHint.TRASH;
-        if (s.contains("hand")) return TargetHint.HAND;
-        if (s.contains("field") || s.contains("put") && s.contains("signi")) return TargetHint.FIELD;
-        if (s.contains("attach") || s.contains("acce")) return TargetHint.ATTACH;
+        // Hand-to-deck return (e.g. WX25-P1-046 Exchange Enhance: "from your hand on the bottom of your deck")
+        if ((s.contains("from your hand") || s.contains("手札から") || s.contains("从你的手牌"))
+                && (s.contains("bottom") || s.contains("一番下") || s.contains("最下面"))) {
+            return TargetHint.BOTTOM;
+        }
+        // Bug 2.1 fix: prioritize explicit hand/deck pickup phrases BEFORE trash/discard/down/bottom
+        if (s.contains("to your hand") || s.contains("to the hand") || s.contains("手札に加え") || s.contains("加入手牌")) {
+            return TargetHint.HAND;
+        }
+        if (s.contains("bottom of your deck") || s.contains("on the bottom") || s.contains("一番下に置") || s.contains("牌组最下面")) {
+            return TargetHint.BOTTOM;
+        }
+        if (s.contains("attach") || s.contains("acce") || s.contains("アクセ") || s.contains("附属")) return TargetHint.ATTACH;
+        if (s.contains("banish") || s.contains("バニッシュ")) return TargetHint.BANISH;
+        if (s.contains("freeze") || s.contains("凍結")) return TargetHint.FREEZE;
+        if (s.contains("down") || s.contains("ダウン")) return TargetHint.DOWN;
+        if (s.contains("trash") || s.contains("トラッシュ")) return TargetHint.TRASH;
+        if (s.contains("hand") || s.contains("手札")) return TargetHint.HAND;
+        if (s.contains("field") || (s.contains("put") && s.contains("signi")) || s.contains("場に出す")) return TargetHint.FIELD;
         if (s.contains("power")) return s.contains("-") ? TargetHint.MINUS : TargetHint.PLUS;
         return null;
+    }
+
+    private static PromptKind refinePromptKind(PromptKind kind, List<AiCardOption> validOpts) {
+        if (validOpts == null || validOpts.isEmpty()) return kind;
+        boolean allLookedOrDeck = true;
+        for (AiCardOption o : validOpts) {
+            if (o.location != open.batoru.core.gameplay.GameConst.CardLocation.LOOKED
+                    && o.location != open.batoru.core.gameplay.GameConst.CardLocation.DECK_MAIN) {
+                allLookedOrDeck = false;
+                break;
+            }
+        }
+        if (allLookedOrDeck && kind == PromptKind.DISCARD) {
+            return PromptKind.SEARCH_DECK;
+        }
+        return kind;
+    }
+
+    private static TargetHint refineTargetHint(TargetHint hint, String title, String desc, List<AiCardOption> validOpts) {
+        if (validOpts == null || validOpts.isEmpty()) return hint;
+        boolean allLookedOrDeck = true;
+        for (AiCardOption o : validOpts) {
+            if (o.location != open.batoru.core.gameplay.GameConst.CardLocation.LOOKED
+                    && o.location != open.batoru.core.gameplay.GameConst.CardLocation.DECK_MAIN) {
+                allLookedOrDeck = false;
+                break;
+            }
+        }
+        if (allLookedOrDeck && (hint == null || hint == TargetHint.TRASH || hint == TargetHint.DISCARD)) {
+            String s = ((title != null ? title : "") + " " + (desc != null ? desc : "")).toLowerCase();
+            if (s.contains("hand") || s.contains("reveal") || s.contains("add") || s.contains("手札") || s.contains("公開") || s.isEmpty()) {
+                return TargetHint.HAND;
+            }
+        }
+        // If all valid targets are in HAND and prompt says bottom/deck (e.g. Exchange Enhance), use TargetHint.BOTTOM
+        boolean allHand = true;
+        for (AiCardOption o : validOpts) {
+            if (o.location != open.batoru.core.gameplay.GameConst.CardLocation.HAND) {
+                allHand = false;
+                break;
+            }
+        }
+        if (allHand) {
+            String s = ((title != null ? title : "") + " " + (desc != null ? desc : "")).toLowerCase();
+            if (s.contains("bottom") || s.contains("deck") || s.contains("一番下") || s.contains("デッキ") || s.contains("最下面")) {
+                return TargetHint.BOTTOM;
+            }
+        }
+        return hint;
+    }
+
+    /**
+     * Bug 2.2 fix: detects optional Bet / Cost-Reduction prompts (UI_GAME_WINDOW_PAY_TITLE_REDUCTION
+     * and UI_GAME_WINDOW_PAY_TITLE_BET across EN/JP/ES/ZH) such as WX26-P1-003 Heated Headlong Rush,
+     * without matching generic "Multiple costs available" or "Pay additional cost?" prompts.
+     */
+    static boolean looksLikeCostReductionPrompt(String title, String desc, String alias) {
+        String combined = ((title != null ? title : "") + " "
+                + (desc != null ? desc : "") + " "
+                + (alias != null ? alias : "")).toLowerCase();
+        boolean mentionsBetOrReduce = combined.contains("reduction") || combined.contains("reduce")
+                || combined.contains("use bet") || combined.contains("bet?") || combined.contains("apostar")
+                || combined.contains("reductor") || combined.contains("ベット")
+                || combined.contains("軽減") || combined.contains("减免") || combined.contains("下注");
+        if (!mentionsBetOrReduce) return false;
+        // If description explicitly grants a non-reduction bonus effect (e.g. "if you bet, draw/banish"), allow Bet!
+        boolean hasExtraBetEffect = (combined.contains("if you bet") || combined.contains("ベットしていた場合"))
+                && !combined.contains("reduce") && !combined.contains("reduction")
+                && !combined.contains("軽減") && !combined.contains("減") && !combined.contains("减");
+        return !hasExtraBetEffect;
     }
 
     private static CardColor getPrimaryEnerGroupColor(FieldZoneEnerGroup g) {

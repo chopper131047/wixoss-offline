@@ -58,6 +58,10 @@ public final class OfflineHooks {
     private static final Set<GameAction<?>> SENT_ACTIONS =
             Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
 
+    /** Tracks the most recently queued ActionRefresh so its paired RuleProcessing ActionTrash() gets a LC pop hint. */
+    private static volatile int lastRefreshOrderId = -1;
+    private static volatile int lastRefreshRoleId = -1;
+
     private static volatile boolean metaInitialized = false;
 
     private static synchronized void ensureMetaSocket() {
@@ -341,9 +345,24 @@ public final class OfflineHooks {
 
     public static void onActionQueued(int orderId, GameAction<?> action) {
         if (action == null || !OfflineConfig.isOfflineEnabled()) return;
+        String simple = action.getClass().getSimpleName();
+
+        // 1. Track ActionRefresh -> inform server to move Trash -> Deck and tag the paired Refresh Penalty ActionTrash()!
+        if ("ActionRefresh".equals(simple)) {
+            try {
+                Field fRole = action.getClass().getDeclaredField("rolePlayer");
+                fRole.setAccessible(true);
+                GamePlayerRole r = (GamePlayerRole) fRole.get(action);
+                if (r != null) {
+                    lastRefreshOrderId = orderId;
+                    lastRefreshRoleId = r.getId();
+                    sendMeta("REFRESH|" + orderId + "|" + r.getId());
+                }
+            } catch (Exception ignored) {}
+        }
+
         ConcurrentLinkedDeque<String> q = PENDING_ABILITY_META.get();
         if (!q.isEmpty()) {
-            String simple = action.getClass().getSimpleName();
             if (isMetaConsumerAction(simple)) {
                 String hint = q.peekFirst();
                 if (hint != null && hint.startsWith("MILL_UNTIL|") && "ActionTrash".equals(simple)) {
@@ -361,6 +380,32 @@ public final class OfflineHooks {
                 // If a MILL_UNTIL was left over and a different action is queued, drop it
                 if (q.peekFirst() != null && q.peekFirst().startsWith("MILL_UNTIL|")) {
                     q.pollFirst();
+                }
+            }
+        }
+
+        // 2. Refresh Penalty: RuleProcessing.callDefaultRefreshBehavior queues a no-arg ActionTrash()
+        //    immediately after ActionRefresh + ActionShuffleDeck to trash the top Life Cloth!
+        if ("ActionTrash".equals(simple) && !ACTION_META_MAP.containsKey(action)) {
+            CardIndex ci = extractCardIndex(action);
+            if (ci == null && lastRefreshRoleId >= 0
+                    && orderId > lastRefreshOrderId && orderId <= lastRefreshOrderId + 4) {
+                ACTION_META_MAP.put(action, "ZONE_POP|" + lastRefreshRoleId + "|LC|TOP|1");
+                lastRefreshOrderId = -1;
+                lastRefreshRoleId = -1;
+            }
+        }
+
+        // 3. Hidden-zone known-card sync: when one side (e.g. HOST moving remaining LOOKED cards to ENER)
+        //    queues an action with a known CardIndex from a hidden zone (O/H/DL/LC/D), HOST will NOT call
+        //    requestData(), whereas GUEST (holding dummy id=0) WILL call requestData()!
+        //    Sending CARD_HINT lets GameSession immediately resolve GUEST's RQ with the exact card id!
+        if (orderId > 0) {
+            CardIndex ci = extractCardIndex(action);
+            if (ci != null && ci.getId() != 0) {
+                String loc = locStr(ci.getLocation());
+                if ("O".equals(loc) || "H".equals(loc) || "DL".equals(loc) || "LC".equals(loc) || "D".equals(loc)) {
+                    sendMeta("CARD_HINT|" + orderId + "|" + ci.getId() + "|" + loc + "|" + roleIdStr(ci.getCurrentOwnerSafe()));
                 }
             }
         }

@@ -12,6 +12,7 @@ import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
+import javafx.scene.control.PasswordField;
 import javafx.scene.control.Separator;
 import javafx.scene.control.TextField;
 import javafx.scene.layout.GridPane;
@@ -49,9 +50,23 @@ public final class OfflineLauncherApp extends Application {
     private static final String MODE_AI_VS_AI = "AI vs AI (Watch Bots)";
     private static final String MODE_SOLO_2P = "2-Side Solo (Dual Windows)";
 
+    private static final String ENGINE_HEURISTIC = "HEURISTIC (Offline)";
+    private static final String ENGINE_LLM_HYBRID = "LLM Hybrid (Ollama / API)";
+
+    private static final String PRESET_OLLAMA = "Ollama (Local)";
+    private static final String PRESET_GEMINI = "Gemini API";
+    private static final String PRESET_OPENAI = "OpenAI / Custom";
+
     private ComboBox<String> modeCombo;
     private ComboBox<String> aiDifficultyCombo;
+    private ComboBox<String> aiEngineCombo;
     private CheckBox hideAiWindowCheck;
+
+    private GridPane llmGrid;
+    private ComboBox<String> llmPresetCombo;
+    private TextField llmEndpointField;
+    private TextField llmModelField;
+    private PasswordField llmApiKeyField;
     private Label p1RoleLabel;
     private Label p2RoleLabel;
     private Label subHeaderLabel;
@@ -103,13 +118,44 @@ public final class OfflineLauncherApp extends Application {
         modeCombo.setValue(MODE_VS_AI);
         aiDifficultyCombo = new ComboBox<>(FXCollections.observableArrayList("EASY", "NORMAL", "HARD"));
         aiDifficultyCombo.setValue("NORMAL");
+        aiEngineCombo = new ComboBox<>(FXCollections.observableArrayList(ENGINE_HEURISTIC, ENGINE_LLM_HYBRID));
+        aiEngineCombo.setValue(ENGINE_HEURISTIC);
         hideAiWindowCheck = styledCheckBox("Hide AI Window", true);
 
         modeBar.getChildren().addAll(
                 styledLabel("Mode:"), modeCombo,
-                styledLabel("AI Difficulty:"), aiDifficultyCombo,
+                styledLabel("Difficulty:"), aiDifficultyCombo,
+                styledLabel("Brain:"), aiEngineCombo,
                 hideAiWindowCheck
         );
+
+        // Hybrid LLM Settings Grid (Default Preset: Ollama Local)
+        llmGrid = new GridPane();
+        llmGrid.setHgap(10);
+        llmGrid.setVgap(6);
+        llmGrid.setPadding(new Insets(8, 10, 8, 10));
+        llmGrid.setStyle("-fx-background-color: #212631; -fx-background-radius: 8; -fx-border-color: #30363d; -fx-border-radius: 8;");
+
+        llmPresetCombo = new ComboBox<>(FXCollections.observableArrayList(PRESET_OLLAMA, PRESET_GEMINI, PRESET_OPENAI));
+        llmPresetCombo.setValue(PRESET_OLLAMA);
+        llmEndpointField = styledTextField(OfflineConfig.DEFAULT_LLM_ENDPOINT);
+        GridPane.setHgrow(llmEndpointField, Priority.ALWAYS);
+        llmModelField = styledTextField(OfflineConfig.DEFAULT_LLM_MODEL);
+        llmModelField.setPrefWidth(160);
+        llmApiKeyField = new PasswordField();
+        llmApiKeyField.setPromptText("Optional for Ollama");
+        llmApiKeyField.setStyle("-fx-background-color: #161b22; -fx-text-fill: #e6edf3; -fx-border-color: #30363d; -fx-border-radius: 4;");
+        llmApiKeyField.setPrefWidth(160);
+
+        llmPresetCombo.setOnAction(e -> applyLlmPreset(llmPresetCombo.getValue()));
+
+        llmGrid.add(styledLabel("LLM Preset:"), 0, 0);
+        llmGrid.add(llmPresetCombo, 1, 0);
+        llmGrid.add(styledLabel("Model:"), 2, 0);
+        llmGrid.add(llmModelField, 3, 0);
+        llmGrid.add(styledLabel("Endpoint:"), 0, 1);
+        llmGrid.add(llmEndpointField, 1, 1, 2, 1);
+        llmGrid.add(llmApiKeyField, 3, 1);
 
         // Deck Selection Grid
         GridPane deckGrid = new GridPane();
@@ -204,16 +250,17 @@ public final class OfflineLauncherApp extends Application {
         statusLabel = new Label("Initializing card database...");
         statusLabel.setStyle("-fx-text-fill: #79c0ff; -fx-font-size: 12px;");
 
-        root.getChildren().addAll(header, subHeaderLabel, new Separator(), modeBar, deckGrid, optGrid, btnRow, statusLabel);
+        root.getChildren().addAll(header, subHeaderLabel, new Separator(), modeBar, llmGrid, deckGrid, optGrid, btnRow, statusLabel);
 
         modeCombo.valueProperty().addListener((obs, o, n) -> updateModeUi());
+        aiEngineCombo.valueProperty().addListener((obs, o, n) -> updateModeUi());
         hideAiWindowCheck.selectedProperty().addListener((obs, o, n) -> updateModeUi());
 
         refreshDeckList();
         loadSavedConfig();
         updateModeUi();
 
-        Scene scene = new Scene(root, 760, 480);
+        Scene scene = new Scene(root, 860, 560);
         stage.setScene(scene);
         stage.setOnCloseRequest(e -> stopActiveMatch());
         stage.show();
@@ -425,13 +472,37 @@ public final class OfflineLauncherApp extends Application {
         return MODE_AI_VS_AI.equals(modeCombo.getValue());
     }
 
+    private boolean isLlmHybridSelected() {
+        return ENGINE_LLM_HYBRID.equals(aiEngineCombo.getValue());
+    }
+
+    private void applyLlmPreset(String preset) {
+        if (PRESET_OLLAMA.equals(preset)) {
+            llmEndpointField.setText("http://localhost:11434/v1/chat/completions");
+            llmModelField.setText("qwen2.5:7b");
+            llmApiKeyField.setPromptText("Optional for Ollama");
+        } else if (PRESET_GEMINI.equals(preset)) {
+            llmEndpointField.setText("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+            llmModelField.setText("gemini-2.5-flash");
+            llmApiKeyField.setPromptText("Gemini API Key");
+        } else {
+            llmEndpointField.setText("https://api.openai.com/v1/chat/completions");
+            llmModelField.setText("gpt-4o-mini");
+            llmApiKeyField.setPromptText("API Key");
+        }
+    }
+
     private void updateModeUi() {
         boolean vsAi = isVsAiMode();
         boolean aiVsAi = isAiVsAiMode();
         boolean usesAi = vsAi || aiVsAi;
+        boolean showLlm = usesAi && isLlmHybridSelected();
         aiDifficultyCombo.setDisable(!usesAi);
+        aiEngineCombo.setDisable(!usesAi);
         hideAiWindowCheck.setDisable(!usesAi);
         sideBySideCheck.setDisable(usesAi && hideAiWindowCheck.isSelected());
+        llmGrid.setVisible(showLlm);
+        llmGrid.setManaged(showLlm);
 
         if (aiVsAi) {
             p1RoleLabel.setText("AI 1 (HOST - ซ้าย):");
@@ -474,7 +545,7 @@ public final class OfflineLauncherApp extends Application {
         cmd.add("--module-path");
         cmd.add(jfxLib);
         cmd.add("--add-modules");
-        cmd.add("javafx.swing,javafx.web,java.compiler,java.desktop,java.instrument");
+        cmd.add("javafx.swing,javafx.web,java.compiler,java.desktop,java.instrument,java.net.http");
         cmd.add("--add-exports");
         cmd.add("java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED");
         cmd.add("-Dfile.encoding=UTF-8");
@@ -499,11 +570,20 @@ public final class OfflineLauncherApp extends Application {
         if (winW != null) cmd.add("-D" + OfflineConfig.PROP_WIN_W + "=" + winW);
         if (winH != null) cmd.add("-D" + OfflineConfig.PROP_WIN_H + "=" + winH);
         if (aiEnabled) {
+            boolean useLlm = isLlmHybridSelected();
             cmd.add("-D" + OfflineConfig.PROP_AI_ENABLED + "=true");
-            cmd.add("-D" + OfflineConfig.PROP_AI_ENGINE + "=HEURISTIC");
+            cmd.add("-D" + OfflineConfig.PROP_AI_ENGINE + "=" + (useLlm ? "LLM_HYBRID" : "HEURISTIC"));
             cmd.add("-D" + OfflineConfig.PROP_AI_DIFFICULTY + "=" + (aiDifficulty != null ? aiDifficulty : "NORMAL"));
             cmd.add("-D" + OfflineConfig.PROP_AI_HIDE_WINDOW + "=" + aiHideWindow);
             cmd.add("-D" + OfflineConfig.PROP_AI_DELAY_MS + "=1200");
+            if (useLlm) {
+                cmd.add("-D" + OfflineConfig.PROP_LLM_ENDPOINT + "=" + llmEndpointField.getText().trim());
+                cmd.add("-D" + OfflineConfig.PROP_LLM_MODEL + "=" + llmModelField.getText().trim());
+                if (!llmApiKeyField.getText().trim().isEmpty()) {
+                    cmd.add("-D" + OfflineConfig.PROP_LLM_API_KEY + "=" + llmApiKeyField.getText().trim());
+                }
+                cmd.add("-D" + OfflineConfig.PROP_LLM_TIMEOUT_MS + "=4000");
+            }
         }
         cmd.add("-jar");
         cmd.add("OpenBatoru.jar");
@@ -539,7 +619,12 @@ public final class OfflineLauncherApp extends Application {
             props.load(in);
             if (props.containsKey("mode")) modeCombo.setValue(props.getProperty("mode"));
             if (props.containsKey("ai.difficulty")) aiDifficultyCombo.setValue(props.getProperty("ai.difficulty"));
+            if (props.containsKey("ai.engine")) aiEngineCombo.setValue(props.getProperty("ai.engine"));
             if (props.containsKey("ai.hideWindow")) hideAiWindowCheck.setSelected(Boolean.parseBoolean(props.getProperty("ai.hideWindow")));
+            if (props.containsKey("llm.preset")) llmPresetCombo.setValue(props.getProperty("llm.preset"));
+            if (props.containsKey("llm.endpoint")) llmEndpointField.setText(props.getProperty("llm.endpoint"));
+            if (props.containsKey("llm.model")) llmModelField.setText(props.getProperty("llm.model"));
+            if (props.containsKey("llm.apiKey")) llmApiKeyField.setText(props.getProperty("llm.apiKey"));
             if (props.containsKey("p1.deck")) p1DeckCombo.setValue(props.getProperty("p1.deck"));
             if (props.containsKey("p2.deck")) p2DeckCombo.setValue(props.getProperty("p2.deck"));
             if (props.containsKey("p1.name")) p1NameField.setText(props.getProperty("p1.name"));
@@ -556,7 +641,14 @@ public final class OfflineLauncherApp extends Application {
         Properties props = new Properties();
         props.setProperty("mode", modeCombo.getValue());
         props.setProperty("ai.difficulty", aiDifficultyCombo.getValue());
+        props.setProperty("ai.engine", aiEngineCombo.getValue());
         props.setProperty("ai.hideWindow", String.valueOf(hideAiWindowCheck.isSelected()));
+        props.setProperty("llm.preset", llmPresetCombo.getValue());
+        props.setProperty("llm.endpoint", llmEndpointField.getText().trim());
+        props.setProperty("llm.model", llmModelField.getText().trim());
+        if (!llmApiKeyField.getText().trim().isEmpty()) {
+            props.setProperty("llm.apiKey", llmApiKeyField.getText().trim());
+        }
         if (p1DeckCombo.getValue() != null) props.setProperty("p1.deck", p1DeckCombo.getValue());
         if (p2DeckCombo.getValue() != null) props.setProperty("p2.deck", p2DeckCombo.getValue());
         props.setProperty("p1.name", p1NameField.getText());

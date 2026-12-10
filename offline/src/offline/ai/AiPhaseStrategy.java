@@ -1,8 +1,10 @@
 package offline.ai;
 
+import offline.ai.AiAbilityClassifier.AbilityProfile;
 import offline.ai.AiDecisionProvider.AiCardOption;
 import offline.ai.AiDecisionProvider.AiFreeAction;
 import offline.ai.AiDecisionProvider.FreeActionKind;
+import offline.ai.AiMainPhasePlanner.LanePlan;
 import offline.ai.AiStateSerializer.AiBoardSnapshot;
 import offline.ai.AiStateSerializer.LaneSnapshot;
 import open.batoru.catalog.description.DescriptionParser;
@@ -125,7 +127,13 @@ public final class AiPhaseStrategy {
 
             // A. Playable SIGNI & Spells from Hand
             if (own.getHand() != null) {
-                for (Card3D c3d : own.getHand().getZoneCardList()) {
+                List<Card3D> handCards = own.getHand().getZoneCardList();
+                List<AiCardOption> playableSigniOpts = new ArrayList<>();
+                Map<Integer, Card3D> playableSigniCardMap = new HashMap<>();
+                Map<Integer, CardIndex> playableSigniCiMap = new HashMap<>();
+
+                for (int hIdx = 0; hIdx < handCards.size(); hIdx++) {
+                    Card3D c3d = handCards.get(hIdx);
                     CardIndex ci = c3d.getCardIndex();
                     if (ci == null || ci.getCardReference() == null) continue;
                     Card ref = ci.getCardReference();
@@ -133,55 +141,80 @@ public final class AiPhaseStrategy {
                     if (pr != PlayableResult.OK) continue;
 
                     if (ref.getType() == CardType.SIGNI) {
-                        AiCardOption opt = AiStateSerializer.toCardOption(0, c3d, ci);
-                        for (SIGNIZonePosition lane : SIGNIZonePosition.values()) {
-                            if (!UtilCardPlayableControl.isZoneAvailable(myRole, ci, null, lane.location)) continue;
-                            double score = AiBoardEvaluator.scoreSigniPlay(state, opt, lane, difficulty);
+                        AiCardOption opt = AiStateSerializer.toCardOption(hIdx, c3d, ci);
+                        playableSigniOpts.add(opt);
+                        playableSigniCardMap.put(hIdx, c3d);
+                        playableSigniCiMap.put(hIdx, ci);
+                    } else if (ref.getType() == CardType.SPELL) {
+                        SpellAbility spellAb = SpellAbility.findSpellAbility(ci).orElse(null);
+                        if (spellAb == null || isAbilityUseful(spellAb, state, false, false)) {
+                            AbilityProfile prof = AiAbilityClassifier.classify(spellAb);
+                            double score = difficulty.useThreeLanePlanner
+                                    ? AiMainPhasePlanner.scoreMainPhaseAbility(state, prof, false, difficulty)
+                                    : (state.ownEnerTotal > AiBoardEvaluator.calculateEnerReserve(state, difficulty) ? 28.0 : -10.0);
                             if (score > 0.0) {
-                                legal.add(new AiFreeAction(FreeActionKind.PLAY_SIGNI,
-                                        ref.getName() + " -> " + lane.name(),
-                                        c3d, ci, null, lane, score));
+                                legal.add(new AiFreeAction(FreeActionKind.CAST_SPELL,
+                                        ref.getName(), c3d, ci, null, null, score));
                             }
                         }
-                    } else if (ref.getType() == CardType.SPELL) {
-                        int reserve = AiBoardEvaluator.calculateEnerReserve(state, difficulty);
-                        if (state.ownEnerTotal > reserve) {
-                            SpellAbility spellAb = SpellAbility.findSpellAbility(ci).orElse(null);
-                            if (spellAb == null || isAbilityUseful(spellAb, state, false, false)) {
-                                legal.add(new AiFreeAction(FreeActionKind.CAST_SPELL,
-                                        ref.getName(), c3d, ci, null, null, 28.0));
+                    }
+                }
+
+                // Exact 3-lane Limit Knapsack optimizer on NORMAL / HARD
+                LanePlan lanePlan = difficulty.useThreeLanePlanner
+                        ? AiMainPhasePlanner.computeOptimalLanePlan(state, playableSigniOpts, difficulty)
+                        : null;
+
+                for (AiCardOption opt : playableSigniOpts) {
+                    Card3D c3d = playableSigniCardMap.get(opt.index);
+                    CardIndex ci = playableSigniCiMap.get(opt.index);
+                    Card ref = ci.getCardReference();
+                    SIGNIZonePosition plannedLane = (lanePlan != null) ? lanePlan.plannedPlays.get(opt.index) : null;
+
+                    for (SIGNIZonePosition lane : SIGNIZonePosition.values()) {
+                        if (!UtilCardPlayableControl.isZoneAvailable(myRole, ci, null, lane.location)) continue;
+                        double score = AiBoardEvaluator.scoreSigniPlay(state, opt, lane, difficulty);
+                        if (lanePlan != null && !lanePlan.plannedPlays.isEmpty()) {
+                            if (plannedLane == lane) {
+                                score += 45.0; // Strongly prefer moves that assemble the globally optimal 3-lane board
+                            } else if (plannedLane != null) {
+                                score -= 18.0;
+                            } else if (lanePlan.gainOverCurrent > 15.0) {
+                                score -= 22.0; // Don't waste Limit on a SIGNI excluded from the optimal 3-lane board
                             }
+                        }
+                        if (score > 0.0) {
+                            legal.add(new AiFreeAction(FreeActionKind.PLAY_SIGNI,
+                                    ref.getName() + " -> " + lane.name(),
+                                    c3d, ci, null, lane, score));
                         }
                     }
                 }
             }
 
             // B. Available LRIG Deck abilities (Assist LRIG Grow, Piece, ARTS, Key)
-            int reserve = AiBoardEvaluator.calculateEnerReserve(state, difficulty);
-            if (state.ownEnerTotal >= reserve) {
-                List<Ability> lrigAbilities = UtilAbilityAvailableControl.getAvailableLRIGDeckAbilities(UseTiming.MAIN);
-                if (lrigAbilities != null) {
-                    for (int i = 0; i < lrigAbilities.size(); i++) {
-                        Ability ab = lrigAbilities.get(i);
-                        if (ab == null || !isAbilityUseful(ab, state, false, false)) continue;
-                        String key = "LRIG:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
-                        if (abilityUsesThisTurn.getOrDefault(key, 0) >= 2) continue;
-                        double score = scoreLrigDeckAbility(state, ab, false);
-                        if (score > 0.0) {
-                            legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                                    "LRIGDeck#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, score));
-                        }
+            List<Ability> lrigAbilities = UtilAbilityAvailableControl.getAvailableLRIGDeckAbilities(UseTiming.MAIN);
+            if (lrigAbilities != null) {
+                for (int i = 0; i < lrigAbilities.size(); i++) {
+                    Ability ab = lrigAbilities.get(i);
+                    if (ab == null || !isAbilityUseful(ab, state, false, false)) continue;
+                    String key = "LRIG:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
+                    if (abilityUsesThisTurn.getOrDefault(key, 0) >= 2) continue;
+                    double score = scoreLrigDeckAbility(state, ab, false);
+                    if (score > 0.0) {
+                        legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
+                                "LRIGDeck#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, score));
                     }
                 }
             }
 
             // C. Available Action Abilities on own Center LRIG, Assist LRIGs, and SIGNI
-            collectFieldActionAbilities(own.getLRIGZone() != null ? own.getLRIGZone().getTopCard() : null, state, legal);
-            collectFieldActionAbilities(own.getLRIGAssistZoneLeft() != null ? own.getLRIGAssistZoneLeft().getTopCard() : null, state, legal);
-            collectFieldActionAbilities(own.getLRIGAssistZoneRight() != null ? own.getLRIGAssistZoneRight().getTopCard() : null, state, legal);
+            collectFieldActionAbilities(own.getLRIGZone() != null ? own.getLRIGZone().getTopCard() : null, null, state, legal);
+            collectFieldActionAbilities(own.getLRIGAssistZoneLeft() != null ? own.getLRIGAssistZoneLeft().getTopCard() : null, null, state, legal);
+            collectFieldActionAbilities(own.getLRIGAssistZoneRight() != null ? own.getLRIGAssistZoneRight().getTopCard() : null, null, state, legal);
             for (SIGNIZonePosition pos : SIGNIZonePosition.values()) {
                 ZoneSIGNI zs = own.getSIGNIZone(pos);
-                collectFieldActionAbilities(zs != null ? zs.getTopCard() : null, state, legal);
+                collectFieldActionAbilities(zs != null ? zs.getTopCard() : null, state.getOwnLane(pos), state, legal);
             }
         }
 
@@ -189,7 +222,7 @@ public final class AiPhaseStrategy {
         return executeFreeAction(chosen, pc, UseTiming.MAIN);
     }
 
-    private void collectFieldActionAbilities(Card3D c3d, AiBoardSnapshot state, List<AiFreeAction> legal) {
+    private void collectFieldActionAbilities(Card3D c3d, LaneSnapshot sourceLane, AiBoardSnapshot state, List<AiFreeAction> legal) {
         if (c3d == null || c3d.getCardIndex() == null) return;
         CardIndex ci = c3d.getCardIndex();
         List<Ability> abs = UtilAbilityAvailableControl.getAvailableActionAbilities(UseTiming.MAIN, ci);
@@ -199,10 +232,18 @@ public final class AiPhaseStrategy {
         for (int i = 0; i < abs.size(); i++) {
             Ability ab = abs.get(i);
             if (ab == null || !isAbilityUseful(ab, state, false, false)) continue;
+            AbilityProfile prof = AiAbilityClassifier.classify(ab);
             String key = "ACT:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
-            if (abilityUsesThisTurn.getOrDefault(key, 0) >= 2) continue;
-            // Don't burn all Ener on minor abilities if below reserve (unless lethal)
-            double score = (state.ownEnerTotal > reserve) ? 24.0 : 12.0;
+            // Never repeat a non-stackable keyword grant (e.g. Tacos Lancer) twice on the same card!
+            int maxUses = prof.isNonStackableKeywordGrant() ? 1 : 2;
+            if (abilityUsesThisTurn.getOrDefault(key, 0) >= maxUses) continue;
+            double score;
+            if (difficulty.useThreeLanePlanner) {
+                score = AiMainPhasePlanner.scoreMainPhaseAbility(state, prof, false, sourceLane, difficulty);
+            } else {
+                score = (state.ownEnerTotal > reserve) ? 24.0 : 12.0;
+            }
+            if (score <= 0.0) continue;
             String name = ci.getCardReference() != null ? ci.getCardReference().getName() : ("Card#" + ci.getId());
             legal.add(new AiFreeAction(FreeActionKind.ACTIVATE_FIELD_ABILITY,
                     name + " [ab=" + ab.getAbilityId() + "]@" + i, c3d, ci, ab, null, score));
@@ -210,11 +251,14 @@ public final class AiPhaseStrategy {
     }
 
     private double scoreLrigDeckAbility(AiBoardSnapshot state, Ability ab, boolean isDefense) {
-        // Assist LRIG Grow in Main Phase or Defense Step is very strong!
         if (isDefense) {
-            return AiBoardEvaluator.shouldUseDefensiveCutIn(state, difficulty) ? 60.0 : -10.0;
+            return AiMainPhasePlanner.scoreDefenseAbility(state, AiAbilityClassifier.classify(ab), difficulty);
         }
-        return (difficulty == AiDifficulty.EASY) ? 12.0 : 32.0;
+        if (difficulty == AiDifficulty.EASY) {
+            int reserve = AiBoardEvaluator.calculateEnerReserve(state, difficulty);
+            return (state.ownEnerTotal >= reserve) ? 14.0 : -10.0;
+        }
+        return AiMainPhasePlanner.scoreMainPhaseAbility(state, AiAbilityClassifier.classify(ab), true, difficulty);
     }
 
     // ==================== ATTACK PHASE ====================
@@ -223,8 +267,8 @@ public final class AiPhaseStrategy {
         List<AiFreeAction> legal = new ArrayList<>();
         legal.add(AiFreeAction.pass("end attack pre-step"));
 
-        // Use Attack-timing LRIG Deck abilities when pushing for lethal on Normal/Hard
-        if (difficulty.useLethalAwareness && AiBoardEvaluator.isLethalWindow(state)) {
+        // Use Attack-timing LRIG Deck abilities when pushing damage or lethal on Normal/Hard
+        if (difficulty.useLethalAwareness) {
             List<Ability> lrigAbilities = UtilAbilityAvailableControl.getAvailableLRIGDeckAbilities(UseTiming.ATTACK);
             if (lrigAbilities != null) {
                 for (int i = 0; i < lrigAbilities.size(); i++) {
@@ -232,8 +276,11 @@ public final class AiPhaseStrategy {
                     if (ab == null || !isAbilityUseful(ab, state, false, true)) continue;
                     String key = "LRIG_ATK:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 1) continue;
-                    legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                            "Attack ARTS/Assist#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, 45.0));
+                    double score = AiMainPhasePlanner.scoreAttackPreAbility(state, AiAbilityClassifier.classify(ab), difficulty);
+                    if (score > 0.0) {
+                        legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
+                                "Attack ARTS/Assist#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, score));
+                    }
                 }
             }
         }
@@ -246,7 +293,7 @@ public final class AiPhaseStrategy {
         List<AiFreeAction> legal = new ArrayList<>();
         legal.add(AiFreeAction.pass("end defense step"));
 
-        if (AiBoardEvaluator.shouldUseDefensiveCutIn(state, difficulty)) {
+        if (difficulty.useDefensiveCutIn) {
             List<Ability> lrigAbilities = UtilAbilityAvailableControl.getAvailableLRIGDeckAbilities(UseTiming.ATTACK);
             if (lrigAbilities != null) {
                 for (int i = 0; i < lrigAbilities.size(); i++) {
@@ -254,13 +301,20 @@ public final class AiPhaseStrategy {
                     if (ab == null || !isAbilityUseful(ab, state, true, false)) continue;
                     String key = "LRIG_DEF:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 1) continue;
-                    legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                            "Defense ARTS/Assist#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, 60.0));
+                    double score = AiMainPhasePlanner.scoreDefenseAbility(state, AiAbilityClassifier.classify(ab), difficulty);
+                    if (score > 0.0) {
+                        legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
+                                "Defense ARTS/Assist#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, score));
+                    }
                 }
             }
         }
 
         AiFreeAction chosen = provider.chooseFreeAction(state, legal);
+        if (chosen != null && chosen.kind == FreeActionKind.USE_LRIG_DECK_ABILITY && chosen.ability != null) {
+            int blocks = AiMainPhasePlanner.estimateGrantedDamageBlocks(AiAbilityClassifier.classify(chosen.ability));
+            AiStateSerializer.recordDefenseArtsUsed(state.turnCount, blocks);
+        }
         return executeFreeAction(chosen, pc, UseTiming.ATTACK);
     }
 
@@ -278,17 +332,12 @@ public final class AiPhaseStrategy {
             if (ci.getIndexedInstance() == null) continue;
             if (ci.getIndexedInstance().isState(CardStateFlag.DOWNED)) continue;
 
-            // Prioritize open lanes (direct damage) or lanes where we banish opposing SIGNI!
-            LaneSnapshot opp = state.getOppLane(pos);
-            double ownPwr = ci.getIndexedInstance().getPower().getValue();
-            double score = 50.0;
-            if (opp == null || !opp.occupied) {
-                score = 90.0; // Direct Life Cloth damage!
-            } else if (ownPwr >= opp.power) {
-                score = 75.0 + (opp.power / 1000.0); // Banish opposing SIGNI!
-            } else {
-                score = 35.0; // Still attack (may trigger on-attack effects)
-            }
+            LaneSnapshot ownLane = state.getOwnLane(pos);
+            double score = (ownLane != null)
+                    ? AiMainPhasePlanner.scoreSigniAttackOrder(state, ownLane, difficulty)
+                    : 50.0;
+            if (score <= 0.0) continue;
+
             String name = ci.getCardReference() != null ? ci.getCardReference().getName() : pos.name();
             legal.add(new AiFreeAction(FreeActionKind.ATTACK_SIGNI, name + " (" + pos.name() + ")", c3d, ci, null, pos, score));
         }
@@ -312,6 +361,9 @@ public final class AiPhaseStrategy {
     // ==================== Action Execution ====================
 
     private boolean executeFreeAction(AiFreeAction action, PlayerControl pc, int timing) {
+        if (action != null && action.kind == FreeActionKind.WAIT_ASYNC) {
+            return false; // Waiting for background LLM response without blocking JavaFX thread
+        }
         if (action == null || action.kind == FreeActionKind.PASS_PHASE) {
             System.out.println("[AI] " + (action != null ? action.label : "PASS"));
             pc.onManualPhaseNext();

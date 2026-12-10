@@ -462,6 +462,60 @@ public final class OfflineProtocolTest {
             assertTrue(ribbitG.getDataArgument(1).startsWith("-") && ribbitG.getDataArgument(1).endsWith("~D"),
                     "Guest sees own looked card for WX26-P1-051: " + ribbitG.getDataArgument(1));
 
+            // 11h. Regression test for unrevealed LOOKED -> ENER (ActionPutInEner on Guest while Host doesn't call RQ):
+            //      Case A: Host sends CARD_HINT BEFORE Guest sends RQ (order 1086)
+            //      Case B: Guest sends RQ BEFORE Host sends CARD_HINT (order 1087, race condition proof!)
+            AuthoritativeGameState.CardRecord lookedCardA = st.getPlayer(0).mainDeck.removeFirst();
+            lookedCardA.zone = "O";
+            lookedCardA.originZone = "D";
+            st.getPlayer(0).looked.add(lookedCardA);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "CARD_HINT", "1086", String.valueOf(lookedCardA.id), "O", "0"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "1086", "ActionPutInEner", "tp=0", "tc=5", "cid=0", "loc=O", "owner=0"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1086", "ActionPutInEner"));
+            PacketParser lookEnerG1 = recv(guestSock);
+            assertEquals("RQX", lookEnerG1.getPacketDataToken(), "Guest gets RQX$1086 for LOOKED->ENER via CARD_HINT");
+            assertEquals(lookedCardA.shortToken(), lookEnerG1.getDataArgument(1), "Guest gets shortToken id~img for dummy CardIndex");
+
+            AuthoritativeGameState.CardRecord lookedCardB = st.getPlayer(0).mainDeck.removeFirst();
+            lookedCardB.zone = "O";
+            lookedCardB.originZone = "D";
+            st.getPlayer(0).looked.add(lookedCardB);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "1087", "ActionPutInEner", "tp=0", "tc=5", "cid=0", "loc=O", "owner=0"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1087", "ActionPutInEner"));
+            Thread.sleep(30);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "CARD_HINT", "1087", String.valueOf(lookedCardB.id), "O", "0"));
+            PacketParser lookEnerG2 = recv(guestSock);
+            assertEquals("RQX", lookEnerG2.getPacketDataToken(), "Guest waiting RQ$1087 resolves when Host CARD_HINT arrives");
+            assertEquals(lookedCardB.shortToken(), lookEnerG2.getDataArgument(1), "Guest gets shortToken id~img on late CARD_HINT");
+
+            // 11i. Regression test for Deck-Out Refresh + Refresh Penalty (ActionRefresh 1089 + ActionTrash 1091 -> Trash top Life Cloth!)
+            int trashMovedCount = 0;
+            while (!st.getPlayer(0).mainDeck.isEmpty()) {
+                AuthoritativeGameState.CardRecord dCard = st.getPlayer(0).mainDeck.removeFirst();
+                dCard.zone = "T";
+                dCard.originZone = "T";
+                trashMovedCount++;
+            }
+            assertEquals(0, st.getPlayer(0).mainDeck.size(), "Host deck emptied before refresh");
+            int lcBeforeRefresh = st.getPlayer(0).lifeCloth.size();
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "REFRESH", "1089", "0"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "REFRESH", "1089", "0"));
+            Thread.sleep(30);
+            assertEquals(trashMovedCount, st.getPlayer(0).mainDeck.size(), "META|REFRESH restores all Trash cards back into Main Deck!");
+
+            // Both Host and Guest send RQ for RuleProcessing's no-arg ActionTrash() (1091) with NO hint and cid=0 -> server pops top LC!
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "1091", "ActionTrash", "tp=0", "tc=5"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "1091", "ActionTrash", "tp=0", "tc=5"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1091", "ActionTrash"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1091", "ActionTrash"));
+            PacketParser refTrashH = recv(hostSock);
+            PacketParser refTrashG = recv(guestSock);
+            assertEquals("RQX", refTrashH.getPacketDataToken(), "Host receives RQX$1091 for Refresh Penalty ActionTrash");
+            assertEquals("RQX", refTrashG.getPacketDataToken(), "Guest receives RQX$1091 for Refresh Penalty ActionTrash");
+            assertTrue(refTrashH.getDataArgument(1).endsWith("~LC"), "Refresh Penalty token has ~LC zone suffix: " + refTrashH.getDataArgument(1));
+            assertEquals(refTrashH.getDataArgument(1), refTrashG.getDataArgument(1), "Both players trash the exact same top Life Cloth card");
+            assertEquals(lcBeforeRefresh - 1, st.getPlayer(0).lifeCloth.size(), "Host Life Cloth decremented by 1 on refresh");
+
             // 12. Regression test for Surrender (GG -> sender gets GGX$!1|0, opponent gets GG$0|1|1)
             send(guestSock, localhost, testGamePort, PacketUtil.buildPacket("GG", GameSession.GUEST_KEY));
             PacketParser ggxG = recv(guestSock);

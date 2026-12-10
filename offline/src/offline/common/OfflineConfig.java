@@ -34,6 +34,15 @@ public final class OfflineConfig {
     public static final String PROP_AI_HIDE_WINDOW = "openbatoru.offline.ai.hideWindow";
     public static final String PROP_AI_DELAY_MS = "openbatoru.offline.ai.delayMs";
 
+    // Phase 3: Hybrid LLM settings (OpenAI-compatible: Ollama Local / Gemini / OpenAI)
+    public static final String PROP_LLM_ENDPOINT = "openbatoru.offline.ai.llm.endpoint";
+    public static final String PROP_LLM_MODEL = "openbatoru.offline.ai.llm.model";
+    public static final String PROP_LLM_API_KEY = "openbatoru.offline.ai.llm.apiKey";
+    public static final String PROP_LLM_TIMEOUT_MS = "openbatoru.offline.ai.llm.timeoutMs";
+
+    public static final String DEFAULT_LLM_ENDPOINT = "http://localhost:11434/v1/chat/completions";
+    public static final String DEFAULT_LLM_MODEL = "qwen2.5:7b";
+
     public static boolean isOfflineEnabled() {
         return "true".equalsIgnoreCase(System.getProperty(PROP_ENABLED, "false"));
     }
@@ -63,6 +72,29 @@ public final class OfflineConfig {
             return Math.max(100, Integer.parseInt(System.getProperty(PROP_AI_DELAY_MS, "1200")));
         } catch (Exception e) {
             return 1200;
+        }
+    }
+
+    public static String getLlmEndpoint() {
+        String v = System.getProperty(PROP_LLM_ENDPOINT, DEFAULT_LLM_ENDPOINT);
+        return (v == null || v.trim().isEmpty()) ? DEFAULT_LLM_ENDPOINT : v.trim();
+    }
+
+    public static String getLlmModel() {
+        String v = System.getProperty(PROP_LLM_MODEL, DEFAULT_LLM_MODEL);
+        return (v == null || v.trim().isEmpty()) ? DEFAULT_LLM_MODEL : v.trim();
+    }
+
+    public static String getLlmApiKey() {
+        String v = System.getProperty(PROP_LLM_API_KEY, "");
+        return v == null ? "" : v.trim();
+    }
+
+    public static int getLlmTimeoutMs() {
+        try {
+            return Math.max(1000, Math.min(15000, Integer.parseInt(System.getProperty(PROP_LLM_TIMEOUT_MS, "4000"))));
+        } catch (Exception e) {
+            return 4000;
         }
     }
 

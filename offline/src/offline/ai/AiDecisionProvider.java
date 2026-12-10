@@ -25,7 +25,8 @@ public interface AiDecisionProvider {
         USE_LRIG_DECK_ABILITY,
         ATTACK_SIGNI,
         ATTACK_LRIG,
-        PASS_PHASE
+        PASS_PHASE,
+        WAIT_ASYNC
     }
 
     final class AiFreeAction {
@@ -50,6 +51,10 @@ public interface AiDecisionProvider {
 
         public static AiFreeAction pass(String reason) {
             return new AiFreeAction(FreeActionKind.PASS_PHASE, "PASS (" + reason + ")", null, null, null, null, 0.0);
+        }
+
+        public static AiFreeAction waitAsync() {
+            return new AiFreeAction(FreeActionKind.WAIT_ASYNC, "WAIT_ASYNC", null, null, null, null, 0.0);
         }
 
         @Override
@@ -82,13 +87,20 @@ public interface AiDecisionProvider {
         public final String description;
         public final TargetHint targetHint;
         public final boolean optional;
+        public final boolean isCostReductionPrompt;
 
         public AiPromptContext(PromptKind kind, String title, String description, TargetHint targetHint, boolean optional) {
+            this(kind, title, description, targetHint, optional, false);
+        }
+
+        public AiPromptContext(PromptKind kind, String title, String description, TargetHint targetHint,
+                               boolean optional, boolean isCostReductionPrompt) {
             this.kind = kind != null ? kind : PromptKind.GENERIC;
             this.title = title != null ? title : "";
             this.description = description != null ? description : "";
             this.targetHint = targetHint;
             this.optional = optional;
+            this.isCostReductionPrompt = isCostReductionPrompt;
         }
     }
 
@@ -107,11 +119,30 @@ public interface AiDecisionProvider {
         public final boolean isServant;
         public final boolean hasLifeBurst;
         public final boolean isDowned;
+        public final boolean hasEnterAbility;
+        public final boolean hasOnAttackAbility;
+        public final boolean hasActionAbility;
+        public final boolean hasLancer;
+        public final boolean hasAssassin;
+        public final boolean hasDoubleCrush;
+        public final String abilitySummary;
 
         public AiCardOption(int index, Card3D card3D, CardIndex cardIndex, String name, String imageSet,
                             String cardType, int level, double power, String primaryColor,
                             boolean isOwnCard, CardLocation location, boolean isServant,
                             boolean hasLifeBurst, boolean isDowned) {
+            this(index, card3D, cardIndex, name, imageSet, cardType, level, power, primaryColor,
+                    isOwnCard, location, isServant, hasLifeBurst, isDowned,
+                    false, false, false, false, false, false, "");
+        }
+
+        public AiCardOption(int index, Card3D card3D, CardIndex cardIndex, String name, String imageSet,
+                            String cardType, int level, double power, String primaryColor,
+                            boolean isOwnCard, CardLocation location, boolean isServant,
+                            boolean hasLifeBurst, boolean isDowned,
+                            boolean hasEnterAbility, boolean hasOnAttackAbility, boolean hasActionAbility,
+                            boolean hasLancer, boolean hasAssassin, boolean hasDoubleCrush,
+                            String abilitySummary) {
             this.index = index;
             this.card3D = card3D;
             this.cardIndex = cardIndex;
@@ -126,6 +157,13 @@ public interface AiDecisionProvider {
             this.isServant = isServant;
             this.hasLifeBurst = hasLifeBurst;
             this.isDowned = isDowned;
+            this.hasEnterAbility = hasEnterAbility;
+            this.hasOnAttackAbility = hasOnAttackAbility;
+            this.hasActionAbility = hasActionAbility;
+            this.hasLancer = hasLancer;
+            this.hasAssassin = hasAssassin;
+            this.hasDoubleCrush = hasDoubleCrush;
+            this.abilitySummary = abilitySummary != null ? abilitySummary : "";
         }
     }
 
@@ -175,7 +213,40 @@ public interface AiDecisionProvider {
     int chooseCostIndex(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
                         List<Integer> payableCostIds, boolean canSkip);
 
+    final class AiCatalogOption {
+        public final int index;
+        public final String imageSet;
+        public final String name;
+        public final String description;
+        public final int level;
+        public final double power;
+
+        public AiCatalogOption(int index, String imageSet, String name, String description, int level, double power) {
+            this.index = index;
+            this.imageSet = imageSet != null ? imageSet : "";
+            this.name = name != null ? name : "";
+            this.description = description != null ? description : "";
+            this.level = level;
+            this.power = power;
+        }
+    }
+
     /** Choose minPicks indices from a card catalog list (e.g., Mel Craft Acce). */
     List<Integer> chooseCatalogIndices(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
                                        List<String> imageSets, int minPicks);
+
+    /**
+     * Rich catalog selection with full card metadata (name, description, level, power).
+     * Defaults to delegating to chooseCatalogIndices for backward compatibility.
+     */
+    default List<Integer> chooseCatalogOptions(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
+                                               List<AiCatalogOption> options, int minPicks) {
+        List<String> sets = new java.util.ArrayList<>(options != null ? options.size() : 0);
+        if (options != null) {
+            for (AiCatalogOption o : options) {
+                sets.add(o != null ? o.imageSet : "");
+            }
+        }
+        return chooseCatalogIndices(state, ctx, sets, minPicks);
+    }
 }

@@ -62,6 +62,8 @@ public final class GameSession {
     private final Map<Integer, ActionMeta> actionMetas = new ConcurrentHashMap<>();
     private final Map<Integer, DinfoMeta> dinfoMetas = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> growNextLrigIds = new ConcurrentHashMap<>();
+    private final Map<Integer, CardHintMeta> cardHintMetas = new ConcurrentHashMap<>();
+    private final Map<Integer, Integer> refreshOrderToRole = new ConcurrentHashMap<>();
 
     /** Pending Order 1 (ActionOpenLRIG) RQ waiting for both players to connect. */
     private final Set<Integer> waitingOpenLrigRoles = Collections.synchronizedSet(new HashSet<>());
@@ -143,6 +145,18 @@ public final class GameSession {
             this.roleId = roleId;
             this.numToRequest = numToRequest;
             this.position = position;
+        }
+    }
+
+    private static final class CardHintMeta {
+        final int cid;
+        final String loc;
+        final int owner;
+
+        CardHintMeta(int cid, String loc, int owner) {
+            this.cid = cid;
+            this.loc = loc != null ? loc : "";
+            this.owner = owner;
         }
     }
 
@@ -318,6 +332,36 @@ public final class GameSession {
         } else if ("SHUFFLE_LC".equals(kind) && pp.argCount() >= 3) {
             if (senderRole == AuthoritativeGameState.ROLE_HOST || clientAddrs[AuthoritativeGameState.ROLE_HOST] == null) {
                 state.shuffleLifeCloth(parseIntSafe(pp.arg(2), 0));
+            }
+        } else if ("REFRESH".equals(kind) && pp.argCount() >= 4) {
+            int orderId = parseIntSafe(pp.arg(2), -1);
+            int refreshRole = parseIntSafe(pp.arg(3), -1);
+            if (orderId > 0 && refreshRole >= 0 && refreshOrderToRole.putIfAbsent(orderId, refreshRole) == null) {
+                int moved = state.refreshDeckFromTrash(refreshRole);
+                System.out.println("[GameSession] Refresh at order=" + orderId + " for role=" + refreshRole
+                        + " (restored " + moved + " cards from Trash to Main Deck)");
+            }
+        } else if ("CARD_HINT".equals(kind) && pp.argCount() >= 6) {
+            int orderId = parseIntSafe(pp.arg(2), -1);
+            int cid = parseIntSafe(pp.arg(3), 0);
+            String loc = pp.arg(4);
+            int owner = parseIntSafe(pp.arg(5), -1);
+            if (orderId > 0 && cid != 0) {
+                cardHintMetas.putIfAbsent(orderId, new CardHintMeta(cid, loc, owner));
+                // If opponent already sent RQ for this orderId (e.g. ActionPutInEner from LOOKED), resolve immediately!
+                WaitingRq waiting = waitingOpponentRqs.remove(orderId);
+                if (waiting != null) {
+                    ActionMeta meta = actionMetas.get(orderId);
+                    ResolvedSharedResult resolved = resolveAuthoritativeAction(orderId, waiting.actionName, waiting.requesterRole, meta);
+                    if (resolved != null) {
+                        sharedResults.put(orderId, resolved);
+                        List<String> args = (waiting.requesterRole == AuthoritativeGameState.ROLE_HOST)
+                                ? resolved.hostArgs : resolved.guestArgs;
+                        sendCached(waiting.requesterRole, "RQX", orderId, args);
+                    } else {
+                        waitingOpponentRqs.put(orderId, waiting);
+                    }
+                }
             }
         } else if ("MOVE".equals(kind) && pp.argCount() >= 5) {
             int cid = parseIntSafe(pp.arg(2), 0);
@@ -709,6 +753,44 @@ public final class GameSession {
             }
         }
 
+        // 7. Hidden-zone CARD_HINT reported by the player who knew the card id (e.g. moving unrevealed LOOKED cards to ENER/TRASH/HAND)
+        CardHintMeta cardHint = cardHintMetas.get(orderId);
+        if (cardHint != null && cardHint.cid != 0) {
+            AuthoritativeGameState.CardRecord c = state.getCard(cardHint.cid);
+            if (c != null) {
+                // If requester already holds a dummy CardIndex (meta.loc non-empty), assignCardFromShortPacketData uses shortToken;
+                // otherwise getCardFromPacketData needs fullToken with the original hidden zone label!
+                String tok = (meta != null && !meta.loc.isEmpty())
+                        ? c.shortToken()
+                        : c.fullToken(!cardHint.loc.isEmpty() ? cardHint.loc : c.zone);
+                List<String> bothArgs = Arrays.asList(String.valueOf(orderId), tok);
+                return new ResolvedSharedResult(bothArgs, bothArgs);
+            }
+        }
+
+        // 8. Refresh Penalty fallback: no-arg ActionTrash() queued right after ActionRefresh + ActionShuffleDeck
+        if ("ActionTrash".equals(actionName) && (meta == null || (meta.hint == null && meta.cid == 0))) {
+            Integer refreshRole = findPendingRefreshRoleForOrder(orderId);
+            if (refreshRole != null) {
+                AuthoritativeGameState.CardRecord lc = state.popCard(refreshRole, "LC", true);
+                String tok = (lc != null) ? lc.fullToken("LC") : "0";
+                if (lc != null) {
+                    lc.zone = "T";
+                    lc.originZone = "T";
+                }
+                List<String> bothArgs = Arrays.asList(String.valueOf(orderId), tok);
+                return new ResolvedSharedResult(bothArgs, bothArgs);
+            }
+        }
+
+        return null;
+    }
+
+    private Integer findPendingRefreshRoleForOrder(int trashOrderId) {
+        for (int delta = 1; delta <= 4; delta++) {
+            Integer role = refreshOrderToRole.remove(trashOrderId - delta);
+            if (role != null) return role;
+        }
         return null;
     }
 

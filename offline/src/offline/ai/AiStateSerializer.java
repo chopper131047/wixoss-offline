@@ -1,6 +1,8 @@
 package offline.ai;
 
+import offline.ai.AiDecisionProvider.AiCardOption;
 import open.batoru.catalog.description.DescriptionParser;
+import open.batoru.core.Deck.DeckType;
 import open.batoru.core.Game;
 import open.batoru.core.Game.GamePlayerRole;
 import open.batoru.core.gameplay.CardIndex;
@@ -11,10 +13,16 @@ import open.batoru.core.gameplay.GameConst.GameEventId;
 import open.batoru.core.gameplay.GameConst.GamePhase;
 import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
 import open.batoru.core.gameplay.GameRules;
+import open.batoru.core.gameplay.actions.ActionManualGrow;
 import open.batoru.data.Card;
 import open.batoru.data.CardConst.CardColor;
 import open.batoru.data.ability.Ability;
+import open.batoru.data.ability.AbilityCostList;
+import open.batoru.data.ability.ActionAbility;
 import open.batoru.data.ability.AutoAbility;
+import open.batoru.data.ability.EnterAbility;
+import open.batoru.data.ability.cost.AbilityCost;
+import open.batoru.data.ability.cost.EnerCost;
 import open.batoru.data.ability.stock.StockAbility;
 import open.batoru.data.ability.stock.StockAbilityAssassin;
 import open.batoru.data.ability.stock.StockAbilityDoubleCrush;
@@ -29,8 +37,10 @@ import open.batoru.ui.UI;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Captures a clean, immutable snapshot of the live Open!batoru board state.
@@ -38,6 +48,102 @@ import java.util.Map;
  * for future LLM integration (Phase 3).
  */
 public final class AiStateSerializer {
+
+    // Per-turn Defense Step tracking (prevents double-targeting disabled attackers & spamming 3 ARTS in 1 turn)
+    private static int trackedDefenseTurn = -1;
+    private static final Set<Integer> neutralizedOppCardIdsThisTurn = new HashSet<>();
+    private static int activeDamageBlocksThisTurn = 0;
+    private static int defenseArtsUsedThisTurn = 0;
+
+    // Pending Acce/Accessory attach target tracking (remembers which own SIGNI was just targeted in step 1
+    // so step 2 — CardCatalog or SearchDeck — picks the optimal Acce for THAT exact SIGNI & lane!)
+    public static final class PendingAttachTarget {
+        public final int turnNumber;
+        public final SIGNIZonePosition lanePos;
+        public final String name;
+        public final int level;
+        public final double power;
+        public final boolean downed;
+        public final String summary;
+
+        public PendingAttachTarget(int turnNumber, SIGNIZonePosition lanePos, String name,
+                                   int level, double power, boolean downed, String summary) {
+            this.turnNumber = turnNumber;
+            this.lanePos = lanePos;
+            this.name = name != null ? name : "";
+            this.level = level;
+            this.power = power;
+            this.downed = downed;
+            this.summary = summary != null ? summary : "";
+        }
+    }
+
+    private static PendingAttachTarget pendingAttachTarget = null;
+
+    public static synchronized void recordPendingAttachTarget(AiBoardSnapshot state, AiCardOption opt) {
+        if (opt == null) return;
+        SIGNIZonePosition pos = null;
+        if (opt.location == CardLocation.SIGNI_LEFT) pos = SIGNIZonePosition.LEFT;
+        else if (opt.location == CardLocation.SIGNI_CENTER) pos = SIGNIZonePosition.CENTER;
+        else if (opt.location == CardLocation.SIGNI_RIGHT) pos = SIGNIZonePosition.RIGHT;
+        int turn = state != null ? state.turnCount : 0;
+        pendingAttachTarget = new PendingAttachTarget(
+                turn, pos, opt.name, opt.level, opt.power, opt.isDowned, opt.abilitySummary);
+    }
+
+    public static synchronized void recordPendingAttachTarget(int turnCount, SIGNIZonePosition lanePos,
+                                                              String name, int level, double power,
+                                                              boolean downed, String summary) {
+        pendingAttachTarget = new PendingAttachTarget(turnCount, lanePos, name, level, power, downed, summary);
+    }
+
+    public static synchronized PendingAttachTarget getPendingAttachTarget(AiBoardSnapshot state) {
+        if (pendingAttachTarget == null) return null;
+        if (state != null && pendingAttachTarget.turnNumber != state.turnCount) {
+            pendingAttachTarget = null;
+            return null;
+        }
+        return pendingAttachTarget;
+    }
+
+    public static synchronized void clearPendingAttachTarget() {
+        pendingAttachTarget = null;
+    }
+
+    public static synchronized void syncDefenseTurn(int turnCount) {
+        if (turnCount != trackedDefenseTurn) {
+            trackedDefenseTurn = turnCount;
+            neutralizedOppCardIdsThisTurn.clear();
+            activeDamageBlocksThisTurn = 0;
+            defenseArtsUsedThisTurn = 0;
+            pendingAttachTarget = null;
+        }
+    }
+
+    public static synchronized void recordNeutralizedOppCard(int turnCount, int cardId) {
+        syncDefenseTurn(turnCount);
+        neutralizedOppCardIdsThisTurn.add(cardId);
+    }
+
+    public static synchronized void recordDefenseArtsUsed(int turnCount, int damageBlocksGranted) {
+        syncDefenseTurn(turnCount);
+        defenseArtsUsedThisTurn++;
+        if (damageBlocksGranted > 0) {
+            activeDamageBlocksThisTurn += damageBlocksGranted;
+        }
+    }
+
+    public static synchronized boolean isOppCardNeutralizedThisTurn(int cardId) {
+        return neutralizedOppCardIdsThisTurn.contains(cardId);
+    }
+
+    public static synchronized void resetDefenseTracking() {
+        trackedDefenseTurn = -1;
+        neutralizedOppCardIdsThisTurn.clear();
+        activeDamageBlocksThisTurn = 0;
+        defenseArtsUsedThisTurn = 0;
+        pendingAttachTarget = null;
+    }
 
     public static final class LaneSnapshot {
         public final SIGNIZonePosition pos;
@@ -100,6 +206,19 @@ public final class AiStateSerializer {
         public final List<LaneSnapshot> ownLanes;
         public final List<LaneSnapshot> oppLanes;
 
+        // Enriched tactical telemetry (Pillar 1)
+        public final int ownServantsInHand;
+        public final int ownTrashCount;
+        public final int oppTrashCount;
+        public final int oppLrigLevel;
+        public final boolean oppLrigDowned;
+        public final int nextGrowEnerCost;
+        public final Map<CardColor, Integer> nextGrowColorNeeds;
+        public final int ownRecollectCount;
+        public final List<AiCardOption> ownHandCards;
+        public final int activeDamageBlocksThisTurn;
+        public final int defenseArtsUsedThisTurn;
+
         public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
                                int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
                                String ownLrigColor, boolean ownLrigDowned,
@@ -109,6 +228,51 @@ public final class AiStateSerializer {
                                int ownEnerTotal, int oppEnerTotal,
                                Map<CardColor, Integer> ownEnerByColor,
                                List<LaneSnapshot> ownLanes, List<LaneSnapshot> oppLanes) {
+            this(turnCount, phase, ownTurn, guardStep,
+                    ownLrigLevel, ownLrigLimit, ownSigniLimitUsed, ownLrigColor, ownLrigDowned,
+                    ownLifeCloth, oppLifeCloth, ownHandCount, oppHandCount,
+                    ownDeckCount, oppDeckCount, ownEnerTotal, oppEnerTotal,
+                    ownEnerByColor, ownLanes, oppLanes,
+                    0, 0, 0, Math.min(3, Math.max(0, ownLrigLevel)), false,
+                    0, new EnumMap<>(CardColor.class), 0, new ArrayList<>(), 0, 0);
+        }
+
+        public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
+                               int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
+                               String ownLrigColor, boolean ownLrigDowned,
+                               int ownLifeCloth, int oppLifeCloth,
+                               int ownHandCount, int oppHandCount,
+                               int ownDeckCount, int oppDeckCount,
+                               int ownEnerTotal, int oppEnerTotal,
+                               Map<CardColor, Integer> ownEnerByColor,
+                               List<LaneSnapshot> ownLanes, List<LaneSnapshot> oppLanes,
+                               int ownServantsInHand, int ownTrashCount, int oppTrashCount,
+                               int oppLrigLevel, boolean oppLrigDowned,
+                               int nextGrowEnerCost, Map<CardColor, Integer> nextGrowColorNeeds,
+                               int ownRecollectCount, List<AiCardOption> ownHandCards) {
+            this(turnCount, phase, ownTurn, guardStep,
+                    ownLrigLevel, ownLrigLimit, ownSigniLimitUsed, ownLrigColor, ownLrigDowned,
+                    ownLifeCloth, oppLifeCloth, ownHandCount, oppHandCount,
+                    ownDeckCount, oppDeckCount, ownEnerTotal, oppEnerTotal,
+                    ownEnerByColor, ownLanes, oppLanes,
+                    ownServantsInHand, ownTrashCount, oppTrashCount, oppLrigLevel, oppLrigDowned,
+                    nextGrowEnerCost, nextGrowColorNeeds, ownRecollectCount, ownHandCards, 0, 0);
+        }
+
+        public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
+                               int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
+                               String ownLrigColor, boolean ownLrigDowned,
+                               int ownLifeCloth, int oppLifeCloth,
+                               int ownHandCount, int oppHandCount,
+                               int ownDeckCount, int oppDeckCount,
+                               int ownEnerTotal, int oppEnerTotal,
+                               Map<CardColor, Integer> ownEnerByColor,
+                               List<LaneSnapshot> ownLanes, List<LaneSnapshot> oppLanes,
+                               int ownServantsInHand, int ownTrashCount, int oppTrashCount,
+                               int oppLrigLevel, boolean oppLrigDowned,
+                               int nextGrowEnerCost, Map<CardColor, Integer> nextGrowColorNeeds,
+                               int ownRecollectCount, List<AiCardOption> ownHandCards,
+                               int activeDamageBlocksThisTurn, int defenseArtsUsedThisTurn) {
             this.turnCount = turnCount;
             this.phase = phase;
             this.ownTurn = ownTurn;
@@ -129,6 +293,17 @@ public final class AiStateSerializer {
             this.ownEnerByColor = ownEnerByColor != null ? ownEnerByColor : new EnumMap<>(CardColor.class);
             this.ownLanes = ownLanes != null ? ownLanes : new ArrayList<>();
             this.oppLanes = oppLanes != null ? oppLanes : new ArrayList<>();
+            this.ownServantsInHand = Math.max(0, ownServantsInHand);
+            this.ownTrashCount = Math.max(0, ownTrashCount);
+            this.oppTrashCount = Math.max(0, oppTrashCount);
+            this.oppLrigLevel = Math.max(0, oppLrigLevel);
+            this.oppLrigDowned = oppLrigDowned;
+            this.nextGrowEnerCost = Math.max(0, nextGrowEnerCost);
+            this.nextGrowColorNeeds = nextGrowColorNeeds != null ? nextGrowColorNeeds : new EnumMap<>(CardColor.class);
+            this.ownRecollectCount = Math.max(0, ownRecollectCount);
+            this.ownHandCards = ownHandCards != null ? ownHandCards : new ArrayList<>();
+            this.activeDamageBlocksThisTurn = Math.max(0, activeDamageBlocksThisTurn);
+            this.defenseArtsUsedThisTurn = Math.max(0, defenseArtsUsedThisTurn);
         }
 
         public LaneSnapshot getOwnLane(SIGNIZonePosition pos) {
@@ -181,11 +356,17 @@ public final class AiStateSerializer {
               .append(",\"color\":\"").append(ownLrigColor).append("\"")
               .append(",\"life\":").append(ownLifeCloth)
               .append(",\"hand\":").append(ownHandCount)
+              .append(",\"servants\":").append(ownServantsInHand)
               .append(",\"ener\":").append(ownEnerTotal)
+              .append(",\"nextGrowCost\":").append(nextGrowEnerCost)
+              .append(",\"recollect\":").append(ownRecollectCount)
               .append(",\"deck\":").append(ownDeckCount)
+              .append(",\"trash\":").append(ownTrashCount)
               .append(",\"lanes\":").append(lanesToJson(ownLanes))
               .append("}");
-            sb.append(",\"opp\":{\"life\":").append(oppLifeCloth)
+            sb.append(",\"opp\":{\"lrigLv\":").append(oppLrigLevel)
+              .append(",\"lrigDown\":").append(oppLrigDowned)
+              .append(",\"life\":").append(oppLifeCloth)
               .append(",\"hand\":").append(oppHandCount)
               .append(",\"ener\":").append(oppEnerTotal)
               .append(",\"deck\":").append(oppDeckCount)
@@ -239,6 +420,7 @@ public final class AiStateSerializer {
             PlayerField opp = field.getTopPlayerField();
 
             int turn = rules != null ? rules.getTurnCount() : 0;
+            syncDefenseTurn(turn);
             GamePhase phase = (rules != null && rules.getPhaseList() != null && rules.getPhaseList().getCurrentPhase() != null)
                     ? rules.getPhaseList().getCurrentPhase().getId() : GamePhase.MAIN;
             boolean ownTurn = rules != null && rules.isOwnTurn();
@@ -248,15 +430,47 @@ public final class AiStateSerializer {
             double ownLimit = 0;
             String ownColor = "COLORLESS";
             boolean ownLrigDown = false;
+            CardIndex ownLrigCi = null;
             if (own.getLRIGZone() != null && own.getLRIGZone().getTopCard() != null) {
-                CardIndex ci = own.getLRIGZone().getTopCard().getCardIndex();
-                if (ci != null && ci.getIndexedInstance() != null) {
-                    ownLrigLv = ci.getIndexedInstance().getLevel().getValue();
-                    ownLimit = ci.getIndexedInstance().getLimit().getValue();
-                    CardColor cc = ci.getIndexedInstance().getColor().getPrimaryValue();
+                ownLrigCi = own.getLRIGZone().getTopCard().getCardIndex();
+                if (ownLrigCi != null && ownLrigCi.getIndexedInstance() != null) {
+                    ownLrigLv = ownLrigCi.getIndexedInstance().getLevel().getValue();
+                    ownLimit = ownLrigCi.getIndexedInstance().getLimit().getValue();
+                    CardColor cc = ownLrigCi.getIndexedInstance().getColor().getPrimaryValue();
                     if (cc != null) ownColor = cc.name();
-                    ownLrigDown = ci.getIndexedInstance().isState(CardStateFlag.DOWNED);
+                    ownLrigDown = ownLrigCi.getIndexedInstance().isState(CardStateFlag.DOWNED);
                 }
+            }
+
+            int oppLrigLv = 0;
+            boolean oppLrigDown = false;
+            if (opp.getLRIGZone() != null && opp.getLRIGZone().getTopCard() != null) {
+                CardIndex oci = opp.getLRIGZone().getTopCard().getCardIndex();
+                if (oci != null && oci.getIndexedInstance() != null) {
+                    oppLrigLv = oci.getIndexedInstance().getLevel().getValue();
+                    oppLrigDown = oci.getIndexedInstance().isState(CardStateFlag.DOWNED)
+                            || isOppCardNeutralizedThisTurn(oci.getId());
+                }
+            }
+
+            int nextGrowCost = 0;
+            Map<CardColor, Integer> nextGrowColors = new EnumMap<>(CardColor.class);
+            if (ownLrigCi != null) {
+                try {
+                    CardIndex nextLrig = ActionManualGrow.getNextGrowCandidateLRIG(ownLrigCi);
+                    if (nextLrig != null && nextLrig.getIndexedInstance() != null) {
+                        List<AbilityCostList> costs = nextLrig.getIndexedInstance().getCost();
+                        if (costs != null && !costs.isEmpty() && costs.get(0) != null
+                                && costs.get(0).getDataArray() != null) {
+                            for (AbilityCost c : costs.get(0).getDataArray()) {
+                                if (c instanceof EnerCost) {
+                                    String cs = ((EnerCost) c).getCostString().getValue();
+                                    nextGrowCost += AiAbilityClassifier.parseEnerCostString(cs, nextGrowColors);
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
             }
 
             Map<CardColor, Integer> enerMap = new EnumMap<>(CardColor.class);
@@ -278,25 +492,41 @@ public final class AiStateSerializer {
             int oppLife = opp.getLifeClothZone() != null ? opp.getLifeClothZone().getTotalCards() : 0;
             int ownHand = own.getHand() != null ? own.getHand().getTotalCards() : 0;
             int oppHand = opp.getHand() != null ? opp.getHand().getTotalCards() : 0;
-            int ownDeck = own.getDeckZone(open.batoru.core.Deck.DeckType.MAIN) != null
-                    ? own.getDeckZone(open.batoru.core.Deck.DeckType.MAIN).getTotalCards() : 0;
-            int oppDeck = opp.getDeckZone(open.batoru.core.Deck.DeckType.MAIN) != null
-                    ? opp.getDeckZone(open.batoru.core.Deck.DeckType.MAIN).getTotalCards() : 0;
+            int ownDeck = own.getDeckZone(DeckType.MAIN) != null ? own.getDeckZone(DeckType.MAIN).getTotalCards() : 0;
+            int oppDeck = opp.getDeckZone(DeckType.MAIN) != null ? opp.getDeckZone(DeckType.MAIN).getTotalCards() : 0;
+            int ownTrash = own.getTrashZone(DeckType.MAIN) != null ? own.getTrashZone(DeckType.MAIN).getTotalCards() : 0;
+            int oppTrash = opp.getTrashZone(DeckType.MAIN) != null ? opp.getTrashZone(DeckType.MAIN).getTotalCards() : 0;
+            int ownRecollect = own.getTrashZone(DeckType.LRIG) != null
+                    ? own.getTrashZone(DeckType.LRIG).getTotalCards() : 0;
+
+            List<AiCardOption> handCards = new ArrayList<>();
+            int ownServants = 0;
+            if (own.getHand() != null) {
+                List<Card3D> hList = own.getHand().getZoneCardList();
+                for (int i = 0; i < hList.size(); i++) {
+                    AiCardOption opt = toCardOption(i, hList.get(i), hList.get(i).getCardIndex());
+                    handCards.add(opt);
+                    if (opt.isServant) ownServants++;
+                }
+            }
             int limitUsed = own.getSIGNILimitSum();
 
-            List<LaneSnapshot> ownLanes = readLanes(own);
-            List<LaneSnapshot> oppLanes = readLanes(opp);
+            List<LaneSnapshot> ownLanes = readLanes(own, false);
+            List<LaneSnapshot> oppLanes = readLanes(opp, true);
 
             return new AiBoardSnapshot(turn, phase, ownTurn, guardStep,
                     ownLrigLv, ownLimit, limitUsed, ownColor, ownLrigDown,
                     ownLife, oppLife, ownHand, oppHand, ownDeck, oppDeck,
-                    ownEner, oppEner, enerMap, ownLanes, oppLanes);
+                    ownEner, oppEner, enerMap, ownLanes, oppLanes,
+                    ownServants, ownTrash, oppTrash, oppLrigLv, oppLrigDown,
+                    nextGrowCost, nextGrowColors, ownRecollect, handCards,
+                    activeDamageBlocksThisTurn, defenseArtsUsedThisTurn);
         } catch (Exception e) {
             return emptySnapshot();
         }
     }
 
-    private static List<LaneSnapshot> readLanes(PlayerField pf) {
+    private static List<LaneSnapshot> readLanes(PlayerField pf, boolean isOpponent) {
         List<LaneSnapshot> list = new ArrayList<>(3);
         for (SIGNIZonePosition pos : SIGNIZonePosition.values()) {
             ZoneSIGNI z = pf.getSIGNIZone(pos);
@@ -310,7 +540,8 @@ public final class AiStateSerializer {
 
                 int atkFlags = (inst != null && inst.getAttackModifierFlags() != null)
                         ? inst.getAttackModifierFlags().getValue() : 0;
-                boolean cantAttack = (atkFlags & AttackModifierFlag.CANT_ATTACK) != 0;
+                boolean cantAttack = (atkFlags & AttackModifierFlag.CANT_ATTACK) != 0
+                        || (isOpponent && isOppCardNeutralizedThisTurn(ci.getId()));
                 boolean hasAssassin = (atkFlags & AttackModifierFlag.ASSASSIN) != 0;
                 boolean hasLancer = false;
                 boolean hasSLancer = false;
@@ -400,8 +631,33 @@ public final class AiStateSerializer {
         boolean hasLb = ref != null && ref.hasLifeBurst();
         boolean downed = ci.getIndexedInstance() != null && ci.getIndexedInstance().isState(CardStateFlag.DOWNED);
 
+        boolean hasEnter = false;
+        boolean hasOnAtk = false;
+        boolean hasAct = false;
+        boolean hasLancer = false;
+        boolean hasAssassin = false;
+        boolean hasDoubleCrush = false;
+        if (ci.getIndexedInstance() != null && ci.getIndexedInstance().getAbilityList() != null) {
+            for (Ability ab : ci.getIndexedInstance().getAbilityList()) {
+                if (ab == null || ab.isDisabled()) continue;
+                if (ab instanceof EnterAbility) hasEnter = true;
+                else if (ab instanceof ActionAbility) hasAct = true;
+                else if (ab instanceof AutoAbility && ab.getActiveEvent() == GameEventId.ATTACK) hasOnAtk = true;
+                StockAbility st = ab.getSourceStockAbility();
+                if (st instanceof StockAbilityLancer || st instanceof StockAbilitySLancer) hasLancer = true;
+                if (st instanceof StockAbilityAssassin) hasAssassin = true;
+                if (st instanceof StockAbilityDoubleCrush || st instanceof StockAbilityTripleCrush) hasDoubleCrush = true;
+            }
+        }
+        String summary = "";
+        if (ref != null && ref.getDescription() != null) {
+            String raw = ref.getDescription().replace('\n', ' ').trim();
+            summary = raw.length() > 140 ? raw.substring(0, 140) : raw;
+        }
+
         return new AiDecisionProvider.AiCardOption(idx, c3d, ci, name, img, type, lv, pwr, color,
-                own, loc, isServant, hasLb, downed);
+                own, loc, isServant, hasLb, downed,
+                hasEnter, hasOnAtk, hasAct, hasLancer, hasAssassin, hasDoubleCrush, summary);
     }
 
     private static boolean isOwnCardSafe(CardIndex ci) {

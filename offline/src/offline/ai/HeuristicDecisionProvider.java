@@ -57,6 +57,15 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
         if (ctx.kind == PromptKind.ENER_CHARGE) {
             effMax = Math.min(effMax, 1);
         }
+        // When optionally pulling cards from own Ener Zone to Hand (e.g. High-Speed Takeoff),
+        // preserve at least 2 Ener (or nextGrowEnerCost) so AI doesn't starve itself of Ener!
+        if (effMin == 0 && state != null && ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.HAND
+                && candidates.get(0).isOwnCard
+                && candidates.get(0).location == open.batoru.core.gameplay.GameConst.CardLocation.ENER) {
+            int keepEner = Math.max(2, state.nextGrowEnerCost);
+            int maxSafePull = (state.ownHandCount <= 1) ? effMax : Math.max(1, state.ownEnerTotal - keepEner);
+            effMax = Math.min(effMax, maxSafePull);
+        }
         // Always Guard during Guard step (even if CardPicker has minPicks == 0)
         if (((state != null && state.guardStep) || ctx.kind == PromptKind.GUARD_YES_NO)
                 && AiBoardEvaluator.shouldGuard(state, difficulty)) {
@@ -77,7 +86,7 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                     s = AiBoardEvaluator.scoreDiscard(state, c);
                     break;
                 default:
-                    s = AiBoardEvaluator.scoreTargetCard(state, c, ctx.targetHint);
+                    s = AiBoardEvaluator.scoreTargetCard(state, ctx, c, ctx.targetHint);
                     break;
             }
             scored.add(new ScoredIndex(c.index, s + noise(15.0)));
@@ -136,6 +145,10 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
         if (titleLow.contains("warn") || descLow.contains("skip") || descLow.contains("will be wasted")) {
             return false;
         }
+        // Bug 2.2 fix: decline optional Bet / cost-reduction Yes/No when unreduced Ener is already payable
+        if (AiBoardEvaluator.shouldSkipOptionalCostReduction(state, ctx, difficulty)) {
+            return false;
+        }
         // Skip optional combat-only keyword buffs (e.g. Lancer on WX26-P1-099) on Turn 1 going first (no attack phase!)
         // or when opponent has no SIGNI matching the Lancer power cap
         if (state != null && !descLow.isEmpty()) {
@@ -146,8 +159,21 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                 if (state.turnCount <= 1 && state.ownTurn) {
                     return false;
                 }
-                if (descLow.contains("lancer") && state.countOppSigni() == 0) {
-                    return false;
+                if (descLow.contains("lancer") || descLow.contains("ランサー")) {
+                    if (state.countOppSigni() == 0) {
+                        return false;
+                    }
+                    double cap = AiAbilityClassifier.parseLancerPowerCap(descLow);
+                    if (cap > 0) {
+                        boolean anyMatch = false;
+                        for (AiStateSerializer.LaneSnapshot l : state.oppLanes) {
+                            if (l.occupied && l.power <= cap) {
+                                anyMatch = true;
+                                break;
+                            }
+                        }
+                        if (!anyMatch) return false;
+                    }
                 }
             }
         }
@@ -190,8 +216,31 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                 return -1;
             }
         }
+        // Bug 2.2 fix: skip optional Bet / cost-reduction cost when full Ener cost is already affordable!
+        if (canSkip && AiBoardEvaluator.shouldSkipOptionalCostReduction(state, ctx, difficulty)) {
+            return -1;
+        }
         // Pick first payable cost (usually cheapest / primary cost option)
         return payableCostIds.get(0);
+    }
+
+    @Override
+    public List<Integer> chooseCatalogOptions(AiBoardSnapshot state, AiPromptContext ctx,
+                                              List<AiCatalogOption> options, int minPicks) {
+        List<Integer> picks = new ArrayList<>();
+        if (options == null || options.isEmpty()) return picks;
+        int count = Math.max(1, Math.min(minPicks, options.size()));
+
+        List<ScoredIndex> scored = new ArrayList<>(options.size());
+        for (int i = 0; i < options.size(); i++) {
+            double s = AiBoardEvaluator.scoreCatalogOption(state, ctx, options.get(i)) + noise(22.0);
+            scored.add(new ScoredIndex(i, s));
+        }
+        scored.sort((a, b) -> Double.compare(b.score, a.score));
+        for (int i = 0; i < count && i < scored.size(); i++) {
+            picks.add(scored.get(i).index);
+        }
+        return picks;
     }
 
     @Override

@@ -388,6 +388,27 @@ public final class AuthoritativeGameState {
         }
     }
 
+    /**
+     * Moves all cards currently in Main Trash ("T") for the given player back into their Main Deck ("D")
+     * during ActionRefresh, ensuring the authoritative deck is complete before ActionShuffleDeck runs.
+     */
+    public synchronized int refreshDeckFromTrash(int role) {
+        if (role < 0 || role >= players.length) return 0;
+        PlayerZones pz = players[role];
+        int moved = 0;
+        for (CardRecord c : cardsById.values()) {
+            if (c.ownerRole == role && "T".equals(c.zone)) {
+                c.zone = "D";
+                c.originZone = "D";
+                if (!pz.mainDeck.contains(c)) {
+                    pz.mainDeck.addLast(c);
+                }
+                moved++;
+            }
+        }
+        return moved;
+    }
+
     /** Called via META|MOVE when a known card changes zone on the client. */
     public synchronized void syncCardLocation(int cardId, String oldZone, String newZone) {
         // Do not let pre-game UI animations / Mulligan pre-SELC setLocation mutate server authority

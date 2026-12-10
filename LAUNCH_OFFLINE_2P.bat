@@ -13,7 +13,7 @@ if not exist "offline\build\offline-agent.jar" (
 
 ".\jdk\bin\java.exe" ^
   --module-path ".\jdk\jfx\lib" ^
-  --add-modules javafx.controls,javafx.swing,javafx.web,java.compiler,java.desktop,java.instrument ^
+  --add-modules javafx.controls,javafx.swing,javafx.web,java.compiler,java.desktop,java.instrument,java.net.http ^
   --add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED ^
   -Dfile.encoding=UTF-8 ^
   -Dsun.stdout.encoding=UTF-8 ^

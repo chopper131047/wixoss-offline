@@ -1,14 +1,21 @@
+import offline.ai.AiAbilityClassifier;
+import offline.ai.AiAbilityClassifier.AbilityProfile;
 import offline.ai.AiBoardEvaluator;
 import offline.ai.AiDecisionProvider;
 import offline.ai.AiDecisionProvider.AiCardOption;
+import offline.ai.AiDecisionProvider.AiCatalogOption;
 import offline.ai.AiDecisionProvider.AiFreeAction;
 import offline.ai.AiDecisionProvider.AiPromptContext;
 import offline.ai.AiDecisionProvider.FreeActionKind;
 import offline.ai.AiDecisionProvider.PromptKind;
 import offline.ai.AiDifficulty;
+import offline.ai.AiMainPhasePlanner;
+import offline.ai.AiMainPhasePlanner.LanePlan;
+import offline.ai.AiStateSerializer;
 import offline.ai.AiStateSerializer.AiBoardSnapshot;
 import offline.ai.AiStateSerializer.LaneSnapshot;
 import offline.ai.HeuristicDecisionProvider;
+import offline.ai.LlmDecisionProvider;
 import open.batoru.core.gameplay.GameConst.CardLocation;
 import open.batoru.core.gameplay.GameConst.GamePhase;
 import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
@@ -48,6 +55,17 @@ public final class OfflineAiTest {
         testGuardAndDefenseAwareness();
         testHeuristicDecisionProvider();
         testAbilityUsefulnessAndRecollect();
+        testLookTopToHandAndCostReduction();
+        testThreeLaneLimitOptimizer();
+        testAbilityClassifierAndMainSequencing();
+        testDefenseThreatAndSmartBuffTargeting();
+        testDefenseAntiDoubleTargetAndArtsBudget();
+        testCardRetentionPreGrowAndDuplicates();
+        testNoWastefulOrRedundantActionAbilities();
+        testEarlyArtsPatienceAndExchangeEnhance();
+        testSmartAcceCatalogAndTargetSelection();
+        testSmartAttackOrdering();
+        testLlmResponseParserAndFallback();
         testCompactJsonSerialization();
 
         System.out.println("============================================");
@@ -298,5 +316,544 @@ public final class OfflineAiTest {
         assertTrue(json.contains("\"turn\":3") && json.contains("\"phase\":\"MAIN\""), "JSON contains turn and phase");
         assertTrue(json.contains("\"lrigLv\":2") && json.contains("Ril\\\"Test\\\""), "JSON escapes card name quotes cleanly");
         System.out.println("[PASS] testCompactJsonSerialization");
+    }
+
+    private static void testLookTopToHandAndCostReduction() {
+        AiBoardSnapshot st = new AiBoardSnapshot(3, GamePhase.MAIN, true, false,
+                2, 5.0, 2, "RED", false, 5, 5, 4, 4, 24, 24, 5, 4,
+                new EnumMap<>(CardColor.class), Collections.emptyList(), Collections.emptyList(),
+                0, 3, 2, 2, false, 2, new EnumMap<>(CardColor.class), 2, Collections.emptyList());
+        AiDecisionProvider ai = new HeuristicDecisionProvider(AiDifficulty.HARD, new Random(1L));
+
+        // Bug 2.1: WX26-P1-069 Look top 5, add up to 1 to hand (minPicks=0, maxPicks=1, TargetHint.HAND, location=LOOKED)
+        List<AiCardOption> looked = Arrays.asList(
+                new AiCardOption(0, null, null, "Valor Lv1", "WX26-P1-075", "SIGNI", 1, 3000, "RED",
+                        true, CardLocation.LOOKED, false, false, false, true, false, false, false, false, false, ""),
+                new AiCardOption(1, null, null, "Servant #", "WXDi-P05-056", "SIGNI", 1, 3000, "COLORLESS",
+                        true, CardLocation.LOOKED, true, true, false),
+                new AiCardOption(2, null, null, "Valor Lv2", "WX26-P1-080", "SIGNI", 2, 8000, "RED",
+                        true, CardLocation.LOOKED, false, false, false, true, false, false, false, false, false, "")
+        );
+        AiPromptContext lookCtx = new AiPromptContext(PromptKind.SEARCH_DECK, "Look at top 5",
+                "Look at the top 5 cards of your deck, add up to 1 to your hand.", TargetHint.HAND, true);
+        List<Integer> picked = ai.chooseCardIndices(st, lookCtx, looked, 0, 1);
+        assertEquals(1, picked.size(), "Bug 2.1: MUST pick 1 card from Look-top-5 instead of picking 0!");
+        assertEquals(Integer.valueOf(1), picked.get(0), "Bug 2.1: Picks Servant when holding 0 Servants in hand!");
+
+        // Bug 2.2: WX26-P1-003 Heated Headlong Rush Bet 3 Coins to reduce 1 Colorless Ener when full cost is payable (canSkip=true)
+        AiPromptContext betReduceCtx = new AiPromptContext(PromptKind.CHOICE_COST, "Use Bet?",
+                "If you bet, the use cost of this ARTS is reduced by 1 Colorless.", null, true, true);
+        int costSkip = ai.chooseCostIndex(st, betReduceCtx, Collections.singletonList(0), true);
+        assertEquals(-1, costSkip, "Bug 2.2: Skips Bet cost-reduction when Ener is already abundant (canSkip=true)");
+
+        // When canSkip == false (cannot afford without Bet), MUST pay cost 0!
+        int costMust = ai.chooseCostIndex(st, betReduceCtx, Collections.singletonList(0), false);
+        assertEquals(0, costMust, "Bug 2.2: Pays Bet cost-reduction when mandatory (canSkip=false)");
+
+        // Yes/No Bet-to-reduce prompt should also return false when Ener is sufficient
+        boolean betYesNo = ai.chooseYesNo(st, new AiPromptContext(PromptKind.CHOICE_YES_NO, "Pay reduction cost?",
+                "Reduce cost by 1?", null, true, true));
+        assertTrue(!betYesNo, "Bug 2.2: Declines optional Yes/No cost reduction when Ener is abundant");
+
+        System.out.println("[PASS] testLookTopToHandAndCostReduction");
+    }
+
+    private static void testThreeLaneLimitOptimizer() {
+        List<LaneSnapshot> oppLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "OppWall", 3, 15000, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OppMid", 2, 7000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, false, "", 0, 0, false)
+        );
+        AiBoardSnapshot st = new AiBoardSnapshot(5, GamePhase.MAIN, true, false,
+                3, 6.0, 0, "RED", false, 5, 4, 4, 4, 20, 20, 4, 4,
+                new EnumMap<>(CardColor.class), Collections.emptyList(), oppLanes,
+                0, 5, 5, 3, false, 0, new EnumMap<>(CardColor.class), 3, Collections.emptyList());
+
+        // Hand has Lv3 (12000), Lv2 Assassin (5000), Lv1 DoubleCrush (3000), Lv1 Vanilla (2000) -> Limit 6!
+        // Note: opp LEFT faces own RIGHT; opp CENTER faces own CENTER; opp RIGHT (empty) faces own LEFT!
+        List<AiCardOption> hand = Arrays.asList(
+                new AiCardOption(0, null, null, "Boss Lv3", "C0", "SIGNI", 3, 12000, "RED",
+                        true, CardLocation.HAND, false, false, false, true, false, false, true, false, false, ""),
+                new AiCardOption(1, null, null, "Assassin Lv2", "C1", "SIGNI", 2, 5000, "RED",
+                        true, CardLocation.HAND, false, false, false, false, false, false, false, true, false, ""),
+                new AiCardOption(2, null, null, "DC Lv1", "C2", "SIGNI", 1, 3000, "RED",
+                        true, CardLocation.HAND, false, false, false, false, false, false, false, false, true, ""),
+                new AiCardOption(3, null, null, "Vanilla Lv1", "C3", "SIGNI", 1, 2000, "RED",
+                        true, CardLocation.HAND, false, false, false)
+        );
+
+        LanePlan plan = AiMainPhasePlanner.computeOptimalLanePlan(st, hand, AiDifficulty.HARD);
+        assertEquals(3, plan.plannedPlays.size(), "3-Lane optimizer fills all 3 lanes within Limit 6");
+        assertTrue(plan.plannedPlays.containsKey(0) && plan.plannedPlays.containsKey(1) && plan.plannedPlays.containsKey(2),
+                "Picks {Lv3, Lv2 Assassin, Lv1 DoubleCrush} (sum=6) instead of Vanilla Lv1");
+        assertEquals(SIGNIZonePosition.LEFT, plan.plannedPlays.get(2),
+                "Places Double Crush Lv1 into open lane (LEFT faces opp RIGHT empty)");
+        assertEquals(SIGNIZonePosition.RIGHT, plan.plannedPlays.get(1),
+                "Places Assassin Lv2 facing OppWall 12000 (RIGHT faces opp LEFT)");
+        assertEquals(SIGNIZonePosition.CENTER, plan.plannedPlays.get(0),
+                "Places Lancer Lv3 facing OppMid 7000 (CENTER faces opp CENTER)");
+        System.out.println("[PASS] testThreeLaneLimitOptimizer");
+    }
+
+    private static void testAbilityClassifierAndMainSequencing() {
+        Map<CardColor, Integer> growNeed = new EnumMap<>(CardColor.class);
+        growNeed.put(CardColor.RED, 2);
+        Map<CardColor, Integer> ownEner = new EnumMap<>(CardColor.class);
+        ownEner.put(CardColor.RED, 2);
+
+        // Lv2 LRIG with exactly 2 Red Ener (needed for Lv3 Grow next turn!) and 5 Life
+        AiBoardSnapshot stTightGrow = new AiBoardSnapshot(3, GamePhase.MAIN, true, false,
+                2, 5.0, 0, "RED", false, 5, 5, 4, 4, 24, 24, 2, 2,
+                ownEner, Collections.emptyList(), Collections.emptyList(),
+                1, 2, 2, 2, false, 2, growNeed, 1, Collections.emptyList());
+
+        assertEquals(2, AiBoardEvaluator.calculateEnerReserve(stTightGrow, AiDifficulty.HARD),
+                "HARD reserves exact nextGrowEnerCost (2) when LRIG < Lv3");
+
+        Map<CardColor, Integer> red1 = new EnumMap<>(CardColor.class);
+        red1.put(CardColor.RED, 1);
+        AbilityProfile minorBuff = AiAbilityClassifier.classifyText("Target 1 of your SIGNI, power +2000.",
+                1, red1, 0, 0, 0, false, false, false, false, true, false, false);
+        double buffScore = AiMainPhasePlanner.scoreMainPhaseAbility(stTightGrow, minorBuff, false, AiDifficulty.HARD);
+        assertTrue(buffScore < 0.0, "Blocks spending critical Red Grow Ener on minor Spell before Lv3 Grow");
+
+        // With plenty of Ener (5 Red), Draw 2 + Limit Upper should outscore playing a vanilla SIGNI
+        Map<CardColor, Integer> richEner = new EnumMap<>(CardColor.class);
+        richEner.put(CardColor.RED, 5);
+        AiBoardSnapshot stRich = new AiBoardSnapshot(4, GamePhase.MAIN, true, false,
+                2, 5.0, 0, "RED", false, 5, 5, 4, 4, 24, 24, 5, 3,
+                richEner, Collections.emptyList(), Collections.emptyList(),
+                1, 2, 2, 2, false, 2, growNeed, 1, Collections.emptyList());
+
+        AbilityProfile drawEnhance = AiAbilityClassifier.classifyText("Draw 2 cards. Put 1 Limit Upper onto your LRIG zone.",
+                0, null, 0, 0, 0, false, false, false, true, false, false, false);
+        double drawScore = AiMainPhasePlanner.scoreMainPhaseAbility(stRich, drawEnhance, true, AiDifficulty.HARD);
+        assertTrue(drawScore > 120.0, "0-cost Draw 2 + Limit Upper scores > 120 so AI sequences it BEFORE dumping SIGNI");
+        System.out.println("[PASS] testAbilityClassifierAndMainSequencing");
+    }
+
+    private static void testDefenseThreatAndSmartBuffTargeting() {
+        // Own CENTER blocks Opp CENTER (12000 vanilla -> 0 dmg); Opp LEFT (3000) faces Own RIGHT (empty -> 1 dmg)!
+        List<LaneSnapshot> ownLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "OwnLeft", 2, 5000, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OwnMid", 2, 8000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, false, "", 0, 0, false)
+        );
+        List<LaneSnapshot> oppLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "OppOpen", 1, 3000, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OppBlocked", 3, 12000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "OppBig", 3, 8000, false)
+        );
+        AiBoardSnapshot defState = new AiBoardSnapshot(5, GamePhase.ATTACK_DEF, false, false,
+                3, 6.0, 4, "RED", false, 3, 4, 4, 4, 20, 20, 4, 4,
+                new EnumMap<>(CardColor.class), ownLanes, oppLanes);
+
+        AiCardOption oppOpenCard = new AiCardOption(0, null, null, "OppOpen", "O1", "SIGNI", 1, 3000, "GREEN",
+                false, CardLocation.SIGNI_LEFT, false, false, false);
+        AiCardOption oppBlockedCard = new AiCardOption(1, null, null, "OppBlocked", "O2", "SIGNI", 3, 12000, "GREEN",
+                false, CardLocation.SIGNI_CENTER, false, false, false);
+
+        double sOpen = AiBoardEvaluator.scoreTargetCard(defState, null, oppOpenCard, TargetHint.BANISH);
+        double sBlocked = AiBoardEvaluator.scoreTargetCard(defState, null, oppBlockedCard, TargetHint.BANISH);
+        assertTrue(sOpen > sBlocked, "Defense Step targets open-lane 3000 SIGNI (1 dmg) over blocked 12000 SIGNI (0 dmg)");
+
+        // Smart +3000 buff in Main Phase: OwnLeft (5000 vs OppBig 8000 -> flips to 8000 == 8000 WIN!) beats OwnMid (8000 vs 12000)
+        AiBoardSnapshot mainState = new AiBoardSnapshot(5, GamePhase.MAIN, true, false,
+                3, 6.0, 4, "RED", false, 4, 4, 4, 4, 20, 20, 4, 4,
+                new EnumMap<>(CardColor.class), ownLanes, oppLanes);
+        AiCardOption ownLeftCard = new AiCardOption(0, null, null, "OwnLeft", "A1", "SIGNI", 2, 5000, "RED",
+                true, CardLocation.SIGNI_LEFT, false, false, false);
+        AiCardOption ownMidCard = new AiCardOption(1, null, null, "OwnMid", "A2", "SIGNI", 2, 8000, "RED",
+                true, CardLocation.SIGNI_CENTER, false, false, false);
+        AiPromptContext plus3k = new AiPromptContext(PromptKind.TARGET_CARD, "Buff", "Target 1 of your SIGNI, power +3000.", TargetHint.PLUS, false);
+        double sFlip = AiBoardEvaluator.scoreTargetCard(mainState, plus3k, ownLeftCard, TargetHint.PLUS);
+        double sNoFlip = AiBoardEvaluator.scoreTargetCard(mainState, plus3k, ownMidCard, TargetHint.PLUS);
+        assertTrue(sFlip > sNoFlip, "+3000 buff prioritizes lane where power flips losing battle into winning banish");
+        System.out.println("[PASS] testDefenseThreatAndSmartBuffTargeting");
+    }
+
+    private static void testDefenseAntiDoubleTargetAndArtsBudget() {
+        // Reproduces exact user log scenario (Order 405-435):
+        // Opp LEFT (Card48, open lane, 1 dmg) ALREADY disabled by Veggie Barrier (cantAttack=true)!
+        // Opp CENTER (Card11, blocked lane, 0 dmg)
+        // Opp RIGHT (Card14, open lane, 1 dmg) -> ONLY active threat remaining!
+        List<LaneSnapshot> ownLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, false, "", 0, 0, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "MelBlocker", 2, 5000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, false, "", 0, 0, false)
+        );
+        List<LaneSnapshot> oppLanesAfterVeggie = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Card48Disabled", 3, 12000, false, true, false, false, false, false, 1),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Card11Blocked", 2, 8000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Card14Active", 2, 8000, false)
+        );
+        AiBoardSnapshot afterVeggie = new AiBoardSnapshot(5, GamePhase.ATTACK_DEF, false, false,
+                3, 6.0, 2, "GREEN", false, 5, 5, 4, 4, 20, 20, 4, 4,
+                new EnumMap<>(CardColor.class), ownLanes, oppLanesAfterVeggie,
+                1, 4, 4, 3, false, 0, new EnumMap<>(CardColor.class), 2, Collections.emptyList(),
+                0, 1); // defenseArtsUsedThisTurn = 1
+
+        // 1. Incoming SIGNI damage after disabling Card48 is ONLY 1 (Card14)!
+        assertEquals(1, AiBoardEvaluator.estimateIncomingSigniDamage(afterVeggie),
+                "Already-disabled Card48 contributes 0 damage (only Card14 = 1 dmg left)");
+
+        // 2. Targeting in ATTACK_DEF MUST pick Card14 (active 1 dmg) over disabled Card48 (-200) and blocked Card11 (-40)!
+        AiCardOption c48 = new AiCardOption(0, null, null, "Card48Disabled", "C48", "SIGNI", 3, 12000, "RED",
+                false, CardLocation.SIGNI_LEFT, false, false, false);
+        AiCardOption c11 = new AiCardOption(1, null, null, "Card11Blocked", "C11", "SIGNI", 2, 8000, "RED",
+                false, CardLocation.SIGNI_CENTER, false, false, false);
+        AiCardOption c14 = new AiCardOption(2, null, null, "Card14Active", "C14", "SIGNI", 2, 8000, "RED",
+                false, CardLocation.SIGNI_RIGHT, false, false, false);
+        double s48 = AiBoardEvaluator.scoreTargetCard(afterVeggie, null, c48, TargetHint.ABILITY);
+        double s11 = AiBoardEvaluator.scoreTargetCard(afterVeggie, null, c11, TargetHint.ABILITY);
+        double s14 = AiBoardEvaluator.scoreTargetCard(afterVeggie, null, c14, TargetHint.ABILITY);
+        assertTrue(s14 > 100.0 && s48 <= -150.0 && s11 < 0.0,
+                "Defense targeting picks active Card14 over disabled Card48 and blocked 0-dmg Card11!");
+
+        // 3. Defense ARTS budget: at 5 Life with only 1 non-lethal damage left after Veggie Barrier, DO NOT fire 2nd/3rd ARTS!
+        AbilityProfile highSpeed = AiAbilityClassifier.classifyText(
+                "Target 1 of your opponent's SIGNI, and this turn, the next time it attacks, disable that attack.",
+                1, null, 0, 0, 0, false, false, false, true, false, false, false);
+        AbilityProfile prayer = AiAbilityClassifier.classifyText(
+                "This turn, the next time you would be damaged and the next time after that, instead you aren't damaged.",
+                3, null, 0, 0, 0, false, true, false, true, false, false, false);
+        assertEquals(2, AiMainPhasePlanner.estimateGrantedDamageBlocks(prayer), "Prayer grants 2 damage blocks");
+        assertTrue(AiMainPhasePlanner.scoreDefenseAbility(afterVeggie, highSpeed, AiDifficulty.HARD) < 0.0,
+                "Conserves High-Speed Takeoff after already playing Veggie Barrier on non-lethal 5-Life board");
+        assertTrue(AiMainPhasePlanner.scoreDefenseAbility(afterVeggie, prayer, AiDifficulty.HARD) < 0.0,
+                "Conserves Prayer for Divine Blessings instead of dumping 3 ARTS in 1 non-lethal turn");
+
+        // 4. When facing LETHAL (1 Life, 1 dmg left -> lethal!), DOES allow playing 2nd defensive ARTS to survive!
+        AiBoardSnapshot lethalAfterVeggie = new AiBoardSnapshot(7, GamePhase.ATTACK_DEF, false, false,
+                3, 6.0, 2, "GREEN", false, 1, 3, 4, 4, 15, 15, 3, 4,
+                new EnumMap<>(CardColor.class), ownLanes, oppLanesAfterVeggie,
+                0, 8, 8, 3, false, 0, new EnumMap<>(CardColor.class), 3, Collections.emptyList(),
+                0, 1);
+        assertTrue(AiMainPhasePlanner.scoreDefenseAbility(lethalAfterVeggie, highSpeed, AiDifficulty.HARD) > 0.0,
+                "Plays 2nd defensive ARTS when facing actual LETHAL (1 Life left)!");
+        System.out.println("[PASS] testDefenseAntiDoubleTargetAndArtsBudget");
+    }
+
+    private static void testCardRetentionPreGrowAndDuplicates() {
+        // Turn 3 Ener Phase (LRIG is Lv2, about to Grow to Lv3 right after Ener Phase!)
+        AiCardOption bossWedding = new AiCardOption(0, null, null, "Code Happy Wedding", "WX26-P1-061", "SIGNI",
+                3, 10000, "GREEN", true, CardLocation.HAND, false, false, false,
+                false, false, true, false, false, false,
+                "At the beginning of your attack phase, Ener Charge 1 and target 2 SIGNI get +5000 power.");
+        AiCardOption lv1A = new AiCardOption(1, null, null, "Choco Muffin", "WX26-P1-099", "SIGNI",
+                1, 3000, "GREEN", true, CardLocation.HAND, false, false, false);
+        AiCardOption lv1B = new AiCardOption(2, null, null, "Choco Muffin", "WX26-P1-099", "SIGNI",
+                1, 3000, "GREEN", true, CardLocation.HAND, false, false, false);
+        AiCardOption servant = new AiCardOption(3, null, null, "Servant #", "WX26-P1-122", "SIGNI",
+                1, 3000, "COLORLESS", true, CardLocation.HAND, true, true, false);
+
+        List<AiCardOption> hand = Arrays.asList(bossWedding, lv1A, lv1B, servant);
+        Map<CardColor, Integer> ownEner = new EnumMap<>(CardColor.class);
+        ownEner.put(CardColor.GREEN, 2);
+        Map<CardColor, Integer> growNeed = new EnumMap<>(CardColor.class);
+        growNeed.put(CardColor.GREEN, 2);
+
+        AiBoardSnapshot turn3Ener = new AiBoardSnapshot(5, GamePhase.ENER, true, false,
+                2, 5.0, 2, "GREEN", false, 5, 5, 4, 4, 22, 22, 2, 2,
+                ownEner, Collections.emptyList(), Collections.emptyList(),
+                1, 3, 2, 2, false, 2, growNeed, 2, hand);
+
+        assertEquals(3, AiBoardEvaluator.getEffectiveTurnLevel(turn3Ener),
+                "Effective turn level during Turn 3 Ener Phase (before Lv3 Grow) is 3!");
+
+        double chgBoss = AiBoardEvaluator.scoreEnerCharge(turn3Ener, bossWedding);
+        double chgDupLv1 = AiBoardEvaluator.scoreEnerCharge(turn3Ener, lv1A);
+        double chgServant = AiBoardEvaluator.scoreEnerCharge(turn3Ener, servant);
+        assertTrue(chgDupLv1 > chgBoss && chgBoss < 0.0,
+                "Turn 3 Ener Phase charges duplicate Lv1 instead of Ace Lv3 Boss Code Happy Wedding!");
+        assertTrue(chgDupLv1 > chgServant && chgServant < 0.0,
+                "Turn 3 Ener Phase protects single Servant Guard from being charged!");
+
+        // Discard scoring: discards duplicate Lv1 (positive), protects Boss & Servant (strongly negative)
+        double discBoss = AiBoardEvaluator.scoreDiscard(turn3Ener, bossWedding);
+        double discDupLv1 = AiBoardEvaluator.scoreDiscard(turn3Ener, lv1A);
+        double discServant = AiBoardEvaluator.scoreDiscard(turn3Ener, servant);
+        assertTrue(discDupLv1 > 10.0 && discBoss < -15.0 && discServant < -20.0,
+                "Discard prioritizes duplicate obsolete Lv1 and protects Ace Boss & Servant!");
+
+        // Optional loot discard (min=0, max=3): only discards the duplicate weak Lv1s, NEVER Boss or Servant!
+        AiDecisionProvider ai = new HeuristicDecisionProvider(AiDifficulty.HARD, new Random(1L));
+        List<Integer> lootDiscards = ai.chooseCardIndices(turn3Ener,
+                new AiPromptContext(PromptKind.DISCARD, "Discard up to 3", "Discard up to 3 cards, draw equal.", null, true),
+                hand, 0, 3);
+        assertTrue(!lootDiscards.contains(0) && !lootDiscards.contains(3),
+                "Optional loot discard never throws away Ace Lv3 Boss or Servant!");
+
+        // Look-top-5 pickup at Lv3: prefers Boss with Attack-Phase-Start over vanilla Lv3
+        AiCardOption vanillaLv3 = new AiCardOption(1, null, null, "Vanilla Lv3", "X1", "SIGNI",
+                3, 10000, "GREEN", true, CardLocation.LOOKED, false, false, false);
+        AiCardOption lookedBoss = new AiCardOption(0, null, null, "Code Happy Wedding", "WX26-P1-061", "SIGNI",
+                3, 10000, "GREEN", true, CardLocation.LOOKED, false, false, false,
+                false, false, true, false, false, false,
+                "At the beginning of your attack phase, Ener Charge 1 and target 2 SIGNI get +5000 power.");
+        double pickBoss = AiBoardEvaluator.scoreTargetCard(turn3Ener, null, lookedBoss, TargetHint.HAND);
+        double pickVanilla = AiBoardEvaluator.scoreTargetCard(turn3Ener, null, vanillaLv3, TargetHint.HAND);
+        assertTrue(pickBoss > pickVanilla + 15.0,
+                "Search/Look-top-5 picks Boss with Attack-Phase-Start ability over vanilla same-power SIGNI!");
+
+        System.out.println("[PASS] testCardRetentionPreGrowAndDuplicates");
+    }
+
+    private static void testNoWastefulOrRedundantActionAbilities() {
+        // Reproduces mirror match issues:
+        // 1. Code Eat Tacos @A #C: "this SIGNI gains Lancer (SIGNI with power 2000 or less)"
+        //    -> blocked when facing empty lane OR 3000+ opp SIGNI OR already has Lancer!
+        //    -> allowed ONLY when facing opp SIGNI with power <= 2000!
+        LaneSnapshot tacosLeft = new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Code Eat Tacos", 1, 3000, false);
+        LaneSnapshot tacosAlreadyLancer = new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Code Eat Tacos", 1, 3000, false,
+                false, true, false, false, false, 1);
+        LaneSnapshot montBlancCenter = new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Code Eat Mont Blanc", 2, 8000, false);
+        LaneSnapshot rightSigni = new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Cream Puff", 2, 5000, false);
+        List<LaneSnapshot> fullOwn = Arrays.asList(tacosLeft, montBlancCenter, rightSigni);
+
+        // Opp RIGHT faces Own LEFT!
+        List<LaneSnapshot> oppTooStrong = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, false, "", 0, 0, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OppMid", 2, 8000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Opp3k", 1, 3000, false)
+        );
+        List<LaneSnapshot> oppWeak2k = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, false, "", 0, 0, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OppMid", 2, 8000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Opp2k", 1, 2000, false)
+        );
+        AiBoardSnapshot fullBoardOpp3k = new AiBoardSnapshot(4, GamePhase.MAIN, true, false,
+                2, 5.0, 5, "GREEN", false, 5, 5, 5, 4, 22, 22, 4, 3,
+                new EnumMap<>(CardColor.class), fullOwn, oppTooStrong);
+        AiBoardSnapshot fullBoardOpp2k = new AiBoardSnapshot(4, GamePhase.MAIN, true, false,
+                2, 5.0, 5, "GREEN", false, 5, 5, 5, 4, 22, 22, 4, 3,
+                new EnumMap<>(CardColor.class), fullOwn, oppWeak2k);
+
+        AbilityProfile tacosLancer = AiAbilityClassifier.classifyText(
+                "@A #C: Until end of turn, this SIGNI gains [[Lancer (SIGNI with power 2000 or less)]].",
+                0, null, 1, 0, 0, false, false, false, false, false, false, false);
+        assertEquals(2000.0, tacosLancer.lancerPowerCap, "Parses Lancer power cap 2000");
+        assertTrue(tacosLancer.isNonStackableKeywordGrant(), "Lancer grant marked non-stackable (max 1 use/turn)");
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(fullBoardOpp3k, tacosLancer, false, tacosLeft, AiDifficulty.HARD) < 0.0,
+                "Blocks Tacos Lancer (2000 or less) when facing 3000 SIGNI!");
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(fullBoardOpp2k, tacosLancer, false, tacosAlreadyLancer, AiDifficulty.HARD) < 0.0,
+                "Blocks repeating Tacos Lancer on a SIGNI that ALREADY has Lancer!");
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(fullBoardOpp2k, tacosLancer, false, tacosLeft, AiDifficulty.HARD) > 0.0,
+                "Allows Tacos Lancer (2000 or less) when facing a 2000 SIGNI!");
+
+        // 2. Code Eat Mont Blanc @A #D: Put 1 SIGNI from under onto field -> BLOCKED when all 3 lanes are full!
+        AbilityProfile montBlancDeploy = AiAbilityClassifier.classifyText(
+                "@A #D: Put 1 SIGNI from under this SIGNI onto the field.",
+                0, null, 0, 0, 0, true, false, false, false, false, false, false);
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(fullBoardOpp3k, montBlancDeploy, false, montBlancCenter, AiDifficulty.HARD) < 0.0,
+                "Blocks downing Mont Blanc to deploy from under when all 3 lanes are already full!");
+
+        // 3. Code Eat Sesame Oil @A #C #C: Target 1 SIGNI from your ener zone, and add it to your hand
+        //    -> blocked when hand already has 5 cards (no net resource gain), allowed when hand <= 3 & Ener >= 4!
+        AbilityProfile sesameEnerToHand = AiAbilityClassifier.classifyText(
+                "@A $T1 #C #C: Target 1 SIGNI from your ener zone, and add it to your hand.",
+                0, null, 2, 0, 0, false, false, false, false, false, false, false);
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(fullBoardOpp3k, sesameEnerToHand, false, null, AiDifficulty.HARD) < 0.0,
+                "Blocks Sesame Oil Ener-to-Hand when hand already has 5 cards!");
+
+        // 4. Optional Choco Banana Muffin Enter Lancer (power 3000 or less) declined when opp only has 8000 SIGNI!
+        List<LaneSnapshot> oppOnly8k = Collections.singletonList(
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp8k", 2, 8000, false));
+        AiBoardSnapshot boardOpp8k = makeBoard(3, 5, 5, 4, fullOwn, oppOnly8k);
+        AiDecisionProvider ai = new HeuristicDecisionProvider(AiDifficulty.HARD, new Random(1L));
+        boolean payForUselessLancer = ai.chooseYesNo(boardOpp8k, new AiPromptContext(PromptKind.CHOICE_YES_NO,
+                "Activate effect?", "Until end of turn, this SIGNI gains Lancer (SIGNI with power 3000 or less).", null, true));
+        assertTrue(!payForUselessLancer, "Declines paying Ener for Lancer (3000 or less) when opp only has 8000 SIGNI!");
+
+        System.out.println("[PASS] testNoWastefulOrRedundantActionAbilities");
+    }
+
+    private static void testEarlyArtsPatienceAndExchangeEnhance() {
+        AiCardOption lv1A = new AiCardOption(0, null, null, "Tacos", "WX26-P1-098", "SIGNI",
+                1, 3000, "GREEN", true, CardLocation.HAND, false, false, false, true, true, false, false, false, false, "");
+        AiCardOption lv1B = new AiCardOption(1, null, null, "Muffin", "WX26-P1-099", "SIGNI",
+                1, 3000, "GREEN", true, CardLocation.HAND, false, false, false);
+        AiCardOption lv3Dead = new AiCardOption(2, null, null, "Omurice", "WX26-P2-064", "SIGNI",
+                3, 10000, "GREEN", true, CardLocation.HAND, false, false, false);
+        AiCardOption lv3Dead2 = new AiCardOption(3, null, null, "Wedding", "WX26-P1-061", "SIGNI",
+                3, 10000, "GREEN", true, CardLocation.HAND, false, false, false);
+        AiCardOption servant = new AiCardOption(4, null, null, "Servant #", "WX26-P1-122", "SIGNI",
+                1, 3000, "COLORLESS", true, CardLocation.HAND, true, true, false);
+
+        List<AiCardOption> goodTurn1Hand = Arrays.asList(lv1A, lv1B, lv3Dead, servant);
+        List<AiCardOption> brickTurn1Hand = Arrays.asList(lv3Dead, lv3Dead2, servant);
+
+        AiBoardSnapshot lv1GoodBoard = new AiBoardSnapshot(2, GamePhase.MAIN, true, false,
+                1, 2.0, 0, "GREEN", false, 7, 7, 4, 5, 30, 30, 1, 1,
+                new EnumMap<>(CardColor.class), Collections.emptyList(), Collections.emptyList(),
+                1, 0, 0, 1, false, 1, new EnumMap<>(CardColor.class), 0, goodTurn1Hand);
+        AiBoardSnapshot lv1BrickBoard = new AiBoardSnapshot(2, GamePhase.MAIN, true, false,
+                1, 2.0, 0, "GREEN", false, 7, 7, 3, 5, 30, 30, 1, 1,
+                new EnumMap<>(CardColor.class), Collections.emptyList(), Collections.emptyList(),
+                1, 0, 0, 1, false, 1, new EnumMap<>(CardColor.class), 0, brickTurn1Hand);
+        AiBoardSnapshot lv2Board = new AiBoardSnapshot(4, GamePhase.MAIN, true, false,
+                2, 5.0, 0, "GREEN", false, 6, 6, 4, 4, 24, 24, 3, 2,
+                new EnumMap<>(CardColor.class), Collections.emptyList(), Collections.emptyList(),
+                1, 2, 2, 2, false, 2, new EnumMap<>(CardColor.class), 1, goodTurn1Hand);
+
+        AbilityProfile exchangeEnhance = AiAbilityClassifier.classifyText(
+                "Put up to 5 cards from your hand on the bottom of your deck in any order. Draw a number of cards equal to the number of cards put into the deck this way plus 1. Put 1 [[Limit Upper]] on your LRIG zone.",
+                0, null, 0, 0, 0, false, false, false, true, false, false, false);
+        AbilityProfile spiralWhip = AiAbilityClassifier.classifyText(
+                "Look at the top 5 cards of your deck. Reveal 1 Cooking SIGNI from among them, and add it to your hand, put 1 Cooking SIGNI from among them onto the field... Whenever this SIGNI attacks, banish it.",
+                0, null, 0, 0, 0, false, false, false, true, false, false, false);
+
+        // 1. At Lv1 with playable Lv1 SIGNIs in hand -> HOLD Exchange Enhance and Spiral Whip!
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(lv1GoodBoard, exchangeEnhance, true, null, AiDifficulty.HARD) < 0.0,
+                "Holds WX25-P1-046 Exchange Enhance at Lv1 when hand already has playable Lv1 SIGNIs");
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(lv1GoodBoard, spiralWhip, true, null, AiDifficulty.HARD) < 0.0,
+                "Holds WX26-P1-042 Spiral Whip at Lv1 when hand already has playable Lv1 SIGNIs");
+
+        // 2. At Lv1 with a BRICKED hand (0 playable Lv1 SIGNIs) -> DOES use Exchange Enhance!
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(lv1BrickBoard, exchangeEnhance, true, null, AiDifficulty.HARD) > 50.0,
+                "Uses Exchange Enhance at Lv1 when hand is bricked (0 playable Lv1 SIGNIs)");
+
+        // 3. At Lv2+ -> DOES use Exchange Enhance & Spiral Whip!
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(lv2Board, exchangeEnhance, true, null, AiDifficulty.HARD) > 100.0,
+                "Uses Exchange Enhance at Lv2+ when Limit Upper is valuable");
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(lv2Board, spiralWhip, true, null, AiDifficulty.HARD) > 100.0,
+                "Uses Spiral Whip at Lv2+ to cheat out stronger SIGNI with on-attack banish");
+
+        // 4. When Exchange Enhance returns hand cards to bottom -> returns dead Lv3, KEEPS playable Lv1 & Servant!
+        AiDecisionProvider ai = new HeuristicDecisionProvider(AiDifficulty.HARD, new Random(1L));
+        List<Integer> bottomPicks = ai.chooseCardIndices(lv1GoodBoard,
+                new AiPromptContext(PromptKind.TARGET_CARD, "Choose cards", "Put up to 5 cards from your hand on the bottom of your deck.", TargetHint.BOTTOM, true),
+                goodTurn1Hand, 0, 5);
+        assertTrue(bottomPicks.contains(2) && !bottomPicks.contains(0) && !bottomPicks.contains(3),
+                "Exchange Enhance bottom-decks dead Lv3 and keeps playable Tacos Lv1 & Servant!");
+
+        System.out.println("[PASS] testEarlyArtsPatienceAndExchangeEnhance");
+    }
+
+    private static void testSmartAcceCatalogAndTargetSelection() {
+        AiDecisionProvider ai = new HeuristicDecisionProvider(AiDifficulty.HARD, new Random(1L));
+        AiCatalogOption mayo = new AiCatalogOption(0, "WX26-P1-TK01A", "Code Eat Mayonnaise",
+                "~|@C: The SIGNI with this attached to it as an [[Acce]] gets +3000 power.", 1, 5000);
+        AiCatalogOption steak = new AiCatalogOption(1, "WX26-P1-TK02A", "Code Eat Steak Sauce",
+                "~|@C: The SIGNI with this attached to it as an [[Acce]] gains: @U: Whenever this SIGNI banishes 1 of your opponent's SIGNI in battle, [[Ener Charge 1]].", 2, 10000);
+        AiCatalogOption choco = new AiCatalogOption(2, "WX26-P1-TK03A", "Code Eat Choco Spray",
+                "~|@C: The SIGNI with this attached to it as an [[Acce]] gains: @U: Whenever this SIGNI attacks, target 1 of your opponent's SIGNI with power equal to or less than this SIGNI's power, and you may pay %G %G %X. If you do, banish it.", 3, 13000);
+        List<AiCatalogOption> melCatalog = Arrays.asList(mayo, steak, choco);
+        AiPromptContext acceCtx = new AiPromptContext(PromptKind.CATALOG_CRAFT, "Craft Acce",
+                "Attach 1 craft to it as an [[Acce]].", TargetHint.ATTACH, false);
+
+        // Scenario 1: Own CENTER Lv3 12000 vs Opp CENTER 10000, 5 Green Ener -> pick Choco Spray (idx 2) to banish & deal Life dmg!
+        Map<CardColor, Integer> richGreen = new EnumMap<>(CardColor.class);
+        richGreen.put(CardColor.GREEN, 5);
+        List<LaneSnapshot> own1 = Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Code Eat Boss", 3, 12000, false));
+        List<LaneSnapshot> opp1 = Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp Wall", 3, 10000, false));
+        AiBoardSnapshot boardRich = new AiBoardSnapshot(6, GamePhase.MAIN, true, false,
+                3, 6.0, 3, "GREEN", false, 5, 4, 4, 4, 20, 20, 5, 3, richGreen, own1, opp1);
+        AiStateSerializer.recordPendingAttachTarget(6, SIGNIZonePosition.CENTER, "Code Eat Boss", 3, 12000, false, "");
+        List<Integer> pickRich = ai.chooseCatalogOptions(boardRich, acceCtx, melCatalog, 1);
+        assertEquals(Collections.singletonList(2), pickRich,
+                "With 5 Green Ener and 12k vs 10k blocker, chooses Choco Spray (On-Attack Banish) over Mayonnaise!");
+
+        // Scenario 2: Own CENTER 10000 vs Opp CENTER 8000, only 2 Green Ener (cannot afford Choco Spray) -> pick Steak Sauce (idx 1)!
+        Map<CardColor, Integer> lowGreen = new EnumMap<>(CardColor.class);
+        lowGreen.put(CardColor.GREEN, 2);
+        List<LaneSnapshot> own2 = Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Code Eat Mid", 3, 10000, false));
+        List<LaneSnapshot> opp2 = Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp Mid", 2, 8000, false));
+        AiBoardSnapshot boardLowEner = new AiBoardSnapshot(6, GamePhase.MAIN, true, false,
+                3, 6.0, 3, "GREEN", false, 5, 5, 4, 4, 20, 20, 2, 3, lowGreen, own2, opp2);
+        AiStateSerializer.recordPendingAttachTarget(6, SIGNIZonePosition.CENTER, "Code Eat Mid", 3, 10000, false, "");
+        List<Integer> pickLowEner = ai.chooseCatalogOptions(boardLowEner, acceCtx, melCatalog, 1);
+        assertEquals(Collections.singletonList(1), pickLowEner,
+                "When already winning battle (10k vs 8k) with low Ener, chooses Steak Sauce (Ener Charge 1) over Mayonnaise!");
+
+        // Scenario 3: Own CENTER 8000 vs Opp CENTER 10000 (losing by 2000!) with 2 Ener -> pick Mayonnaise (idx 0) to flip lane!
+        List<LaneSnapshot> own3 = Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Code Eat Lv2", 2, 8000, false));
+        List<LaneSnapshot> opp3 = Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp 10k", 3, 10000, false));
+        AiBoardSnapshot boardLosing = new AiBoardSnapshot(6, GamePhase.MAIN, true, false,
+                3, 6.0, 2, "GREEN", false, 5, 5, 4, 4, 20, 20, 2, 3, lowGreen, own3, opp3);
+        AiStateSerializer.recordPendingAttachTarget(6, SIGNIZonePosition.CENTER, "Code Eat Lv2", 2, 8000, false, "");
+        List<Integer> pickFlip = ai.chooseCatalogOptions(boardLosing, acceCtx, melCatalog, 1);
+        assertEquals(Collections.singletonList(0), pickFlip,
+                "When losing battle by 2000 (8k vs 10k), chooses Mayonnaise (+3000) to flip the lane into a winning banish!");
+
+        // Scenario 4: Mel-Cheers LRIG Deck Acce search (Ketchacha +10k vs Back Fat Mashimashi Lancer vs Soft-Boiled Egg)
+        AiCardOption ketchacha = new AiCardOption(0, null, null, "Ketchacha, Code: Eat", "WXDi-P09-TK01A", "SIGNI", 1, 5000, "GREEN",
+                true, CardLocation.DECK_LRIG, false, false, false, false, false, false, false, false, false,
+                "@C: The SIGNI with this attached to it as an [[Acce]] gets +10000 power.");
+        AiCardOption mashimashi = new AiCardOption(1, null, null, "Back Fat Mashimashi, Code: Eat", "WXDi-P09-TK02A", "SIGNI", 2, 10000, "GREEN",
+                true, CardLocation.DECK_LRIG, false, false, false, false, false, false, false, false, false,
+                "@C: The SIGNI with this attached to it as an [[Acce]] gains [[Lancer]].");
+        AiCardOption softEgg = new AiCardOption(2, null, null, "Soft-Boiled Egg, Code: Eat", "WXDi-P09-TK03A", "SIGNI", 3, 13000, "GREEN",
+                true, CardLocation.DECK_LRIG, false, false, false, false, false, false, false, false, false,
+                "@C: If the SIGNI with this attached to it as an [[Acce]] would leave the field, you may instead remove this from the game.");
+        List<AiCardOption> cheersDeck = Arrays.asList(ketchacha, mashimashi, softEgg);
+        AiPromptContext cheersCtx = new AiPromptContext(PromptKind.TARGET_CARD, "Attach", "Attach a Craft SIGNI from your LRIG Deck", TargetHint.ATTACH, false);
+
+        // Winning battle (10k vs 8k) -> picks Lancer (Mashimashi, idx 1)
+        AiStateSerializer.recordPendingAttachTarget(6, SIGNIZonePosition.CENTER, "Code Eat Mid", 3, 10000, false, "");
+        List<Integer> cheersWin = ai.chooseCardIndices(boardLowEner, cheersCtx, cheersDeck, 1, 1);
+        assertEquals(Collections.singletonList(1), cheersWin,
+                "Mel-Cheers picks Back Fat Mashimashi (Lancer) when facing a banishable blocker!");
+
+        // Losing battle (5k vs 12k) -> picks Ketchacha (+10000, idx 0) to flip battle!
+        List<LaneSnapshot> own5k = Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Small", 1, 5000, false));
+        List<LaneSnapshot> opp12k = Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Big", 3, 12000, false));
+        AiBoardSnapshot board5vs12 = new AiBoardSnapshot(6, GamePhase.MAIN, true, false,
+                3, 6.0, 1, "GREEN", false, 5, 5, 4, 4, 20, 20, 3, 3, lowGreen, own5k, opp12k);
+        AiStateSerializer.recordPendingAttachTarget(6, SIGNIZonePosition.CENTER, "Small", 1, 5000, false, "");
+        List<Integer> cheersFlip = ai.chooseCardIndices(board5vs12, cheersCtx, cheersDeck, 1, 1);
+        assertEquals(Collections.singletonList(0), cheersFlip,
+                "Mel-Cheers picks Ketchacha (+10000) when +10k flips a 5k vs 12k losing lane!");
+
+        // Scenario 5: Step 1 choosing WHICH own SIGNI receives Acce -> prefers upright Happy Wedding over downed vanilla!
+        List<LaneSnapshot> ownAttachLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Vanilla Downed", 2, 8000, true),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Code Happy Wedding", 3, 10000, false)
+        );
+        AiBoardSnapshot attachTargetBoard = new AiBoardSnapshot(6, GamePhase.MAIN, true, false,
+                3, 6.0, 5, "GREEN", false, 5, 5, 4, 4, 20, 20, 5, 3, richGreen, ownAttachLanes, opp1);
+        AiCardOption optDowned = new AiCardOption(0, null, null, "Vanilla Downed", "X1", "SIGNI", 2, 8000, "GREEN",
+                true, CardLocation.SIGNI_LEFT, false, false, true);
+        AiCardOption optWedding = new AiCardOption(1, null, null, "Code Happy Wedding", "WX26-P1-061", "SIGNI", 3, 10000, "GREEN",
+                true, CardLocation.SIGNI_CENTER, false, false, false, false, false, true, false, false, false,
+                "@U: Target up to 2 of your SIGNI with an [[Accessory]] attached to them, they get +5000 power.");
+        List<Integer> targetPick = ai.chooseCardIndices(attachTargetBoard,
+                new AiPromptContext(PromptKind.TARGET_CARD, "Attach", "Target 1 of your Cooking SIGNI to attach an Acce", TargetHint.ATTACH, false),
+                Arrays.asList(optDowned, optWedding), 1, 1);
+        assertEquals(Collections.singletonList(1), targetPick,
+                "Step 1 Attach targeting chooses upright Code Happy Wedding over downed SIGNI!");
+
+        AiStateSerializer.clearPendingAttachTarget();
+        System.out.println("[PASS] testSmartAcceCatalogAndTargetSelection");
+    }
+
+    private static void testSmartAttackOrdering() {
+        List<LaneSnapshot> ownLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "OnAtkRem", 2, 5000, false, false, false, false, false, true, 1),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "NormalOpen", 2, 8000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "DCOpen", 3, 12000, false, false, false, false, false, false, 2)
+        );
+        AiBoardSnapshot st = makeBoard(3, 5, 4, 4, ownLanes, Collections.emptyList());
+        double sRem = AiMainPhasePlanner.scoreSigniAttackOrder(st, ownLanes.get(0), AiDifficulty.HARD);
+        double sNorm = AiMainPhasePlanner.scoreSigniAttackOrder(st, ownLanes.get(1), AiDifficulty.HARD);
+        double sDC = AiMainPhasePlanner.scoreSigniAttackOrder(st, ownLanes.get(2), AiDifficulty.HARD);
+        assertTrue(sRem > sDC && sDC > sNorm, "Attack order: On-Attack Removal > Double Crush Open > Normal Open");
+        System.out.println("[PASS] testSmartAttackOrdering");
+    }
+
+    private static void testLlmResponseParserAndFallback() {
+        assertEquals(2, LlmDecisionProvider.parseSingleChoiceIndex("{\"choice\": 2}", 5), "Parses clean JSON choice");
+        assertEquals(1, LlmDecisionProvider.parseSingleChoiceIndex("<think>Let's analyze lanes...</think>\n```json\n{\"choice\": 1}\n```", 4),
+                "Strips <think> reasoning block and markdown fences cleanly");
+        assertEquals(-1, LlmDecisionProvider.parseSingleChoiceIndex("{\"choice\": 99}", 3), "Rejects out-of-range index to trigger Heuristic fallback");
+        assertEquals(-1, LlmDecisionProvider.parseSingleChoiceIndex("not valid json at all", 3), "Rejects malformed response safely");
+
+        String openaiResp = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"choice\\\": 0}\"}}]}";
+        String extracted = LlmDecisionProvider.extractAssistantContent(openaiResp);
+        assertEquals(0, LlmDecisionProvider.parseSingleChoiceIndex(extracted, 3), "Extracts assistant content from OpenAI-compatible JSON");
+
+        List<Integer> multi = LlmDecisionProvider.parseMultiChoiceIndices("{\"choices\": [2, 0]}", 3, 1, 2);
+        assertEquals(Arrays.asList(2, 0), multi, "Parses multi-choice JSON array");
+        System.out.println("[PASS] testLlmResponseParserAndFallback");
     }
 }

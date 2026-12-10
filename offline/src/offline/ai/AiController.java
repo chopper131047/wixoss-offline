@@ -7,9 +7,11 @@ import offline.ai.AiStateSerializer.AiBoardSnapshot;
 import offline.common.OfflineConfig;
 import open.batoru.core.Game;
 import open.batoru.core.gameplay.ActionQueue;
+import open.batoru.core.gameplay.IdleStateCoordinator;
 import open.batoru.core.gameplay.control.PlayerControl;
 
 import java.lang.reflect.Field;
+import java.util.Collection;
 
 /**
  * Drives the AI opponent inside Client 2 on the JavaFX Application Thread.
@@ -19,6 +21,7 @@ public final class AiController {
 
     private static Timeline loop;
     private static volatile boolean running = false;
+    private static AiController activeInstance;
 
     private final AiDifficulty difficulty;
     private final AiDecisionProvider provider;
@@ -33,8 +36,12 @@ public final class AiController {
     private AiController(AiDifficulty difficulty, int delayMs) {
         this.difficulty = difficulty;
         this.delayMs = delayMs;
-        // Phase 2 uses HeuristicDecisionProvider; Phase 3 can swap in LlmDecisionProvider here
-        this.provider = new HeuristicDecisionProvider(difficulty);
+        String engine = OfflineConfig.getAiEngine();
+        if ("LLM".equalsIgnoreCase(engine) || "LLM_HYBRID".equalsIgnoreCase(engine)) {
+            this.provider = new LlmDecisionProvider(difficulty);
+        } else {
+            this.provider = new HeuristicDecisionProvider(difficulty);
+        }
         this.overlayResolver = new AiOverlayResolver(provider);
         this.phaseStrategy = new AiPhaseStrategy(provider, difficulty, overlayResolver);
     }
@@ -44,11 +51,14 @@ public final class AiController {
         AiDifficulty diff = AiDifficulty.parse(OfflineConfig.getAiDifficulty());
         int delay = OfflineConfig.getAiDelayMs();
         AiController ctrl = new AiController(diff, delay);
+        activeInstance = ctrl;
         running = true;
 
         System.out.println("[AiController] Started! engine=" + OfflineConfig.getAiEngine()
                 + ", difficulty=" + diff + ", delayMs=" + delay
-                + ", hideWindow=" + OfflineConfig.isAiWindowHidden());
+                + ", hideWindow=" + OfflineConfig.isAiWindowHidden()
+                + (("LLM".equalsIgnoreCase(OfflineConfig.getAiEngine()) || "LLM_HYBRID".equalsIgnoreCase(OfflineConfig.getAiEngine()))
+                ? (", llmModel=" + OfflineConfig.getLlmModel() + ", llmEndpoint=" + OfflineConfig.getLlmEndpoint()) : ""));
 
         loop = new Timeline(new KeyFrame(Duration.millis(250), e -> ctrl.tick()));
         loop.setCycleCount(Timeline.INDEFINITE);
@@ -61,6 +71,10 @@ public final class AiController {
             loop.stop();
             loop = null;
         }
+        if (activeInstance != null && activeInstance.provider instanceof LlmDecisionProvider) {
+            ((LlmDecisionProvider) activeInstance.provider).shutdown();
+        }
+        activeInstance = null;
     }
 
     private void tick() {
@@ -90,13 +104,17 @@ public final class AiController {
                 return;
             }
 
-            // 2. When PlayerControl is unlocked, no effect chain is mid-resolution, and ActionQueue is idle,
-            //    evaluate free actions (Main / Attack / Defense Cut-In)
+            // 2. When PlayerControl is unlocked, NOT in a Guard step, IdleStateCoordinator has no active
+            //    callback locks (ActionPayCost/CostCallbackThread/EffectCallbackThread), effect chain is complete,
+            //    and ActionQueue has no queued/pending actions -> evaluate free actions (Main / Attack / Defense Cut-In).
+            //    This prevents racing PASS against 978. ActionEmpty (@CALL: GUARD) after opponent guards LRIG attack!
             ActionQueue aq = game.getActionQueue();
             boolean effectComplete = (game.getGameRules() == null
                     || game.getGameRules().getEffectProcessor() == null
                     || game.getGameRules().getEffectProcessor().isComplete());
-            if (!pcLocked && effectComplete && aq != null && !aq.isBusy()) {
+            boolean idleCoordClear = isIdleCoordinatorClear(game);
+            boolean aqFullyIdle = aq != null && !aq.isBusy() && aq.getLastOrder() == aq.getLastProcessedOrder();
+            if (!pcLocked && !state.guardStep && effectComplete && idleCoordClear && aqFullyIdle) {
                 if (phaseStrategy.stepIdlePhase(state)) {
                     lastActionTimeMs = now;
                     lastDiagTimeMs = now;
@@ -135,5 +153,19 @@ public final class AiController {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private static boolean isIdleCoordinatorClear(Game game) {
+        try {
+            IdleStateCoordinator coord = game.getIdleStateCoordinator();
+            if (coord == null) return true;
+            Field f = IdleStateCoordinator.class.getDeclaredField("busyObjects");
+            f.setAccessible(true);
+            Object v = f.get(coord);
+            if (v instanceof Collection) {
+                return ((Collection<?>) v).isEmpty();
+            }
+        } catch (Exception ignored) {}
+        return true;
     }
 }
