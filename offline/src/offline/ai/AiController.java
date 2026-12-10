@@ -27,6 +27,7 @@ public final class AiController {
     private final int delayMs;
 
     private long lastActionTimeMs = 0L;
+    private long lastDiagTimeMs = 0L;
     private int consecutiveStalls = 0;
 
     private AiController(AiDifficulty difficulty, int delayMs) {
@@ -66,36 +67,63 @@ public final class AiController {
         if (!running) return;
         try {
             Game game = Game.getCurrentGame();
-            if (game == null || !game.isActiveGame()) return;
+            if (game == null) return;
+            Game.GameState gs = game.getGameState();
+            if (gs != Game.GameState.PRE_GAME && gs != Game.GameState.IN_PROGRESS) return;
 
             PlayerControl pc = game.getPlayerControl();
-            if (pc == null || isPlayerControlLocked(pc)) return;
+            if (pc == null) return;
+            boolean pcLocked = isPlayerControlLocked(pc);
 
             long now = System.currentTimeMillis();
             if (now - lastActionTimeMs < delayMs) return;
 
             AiBoardSnapshot state = AiStateSerializer.captureLive();
 
-            // 1. Always resolve open OverlayWindows / active Pickers first
+            // 1. Always resolve open OverlayWindows / active Pickers first — even when PlayerControl.isLocked == true!
+            //    Open!batoru's EffectProcessing.setIdle(false) locks PlayerControl during ALL ability resolution
+            //    (Enter/Auto/LifeBurst/Spell/Guard prompts), while each OverlayWindow/Picker tracks its own isLocked().
             if (overlayResolver.resolveIfPresent(state)) {
                 lastActionTimeMs = now;
+                lastDiagTimeMs = now;
                 consecutiveStalls = 0;
                 return;
             }
 
-            // 2. When ActionQueue is idle, evaluate free actions (Main / Attack / Defense Cut-In)
+            // 2. When PlayerControl is unlocked, no effect chain is mid-resolution, and ActionQueue is idle,
+            //    evaluate free actions (Main / Attack / Defense Cut-In)
             ActionQueue aq = game.getActionQueue();
-            if (aq != null && !aq.isBusy()) {
+            boolean effectComplete = (game.getGameRules() == null
+                    || game.getGameRules().getEffectProcessor() == null
+                    || game.getGameRules().getEffectProcessor().isComplete());
+            if (!pcLocked && effectComplete && aq != null && !aq.isBusy()) {
                 if (phaseStrategy.stepIdlePhase(state)) {
                     lastActionTimeMs = now;
+                    lastDiagTimeMs = now;
                     consecutiveStalls = 0;
+                    return;
                 }
             }
+            maybeLogStall(now, game, pc, pcLocked);
         } catch (Throwable t) {
             consecutiveStalls++;
             if (consecutiveStalls <= 5 || consecutiveStalls % 20 == 0) {
                 System.err.println("[AiController] Tick error (#" + consecutiveStalls + "): " + t);
             }
+        }
+    }
+
+    private void maybeLogStall(long now, Game game, PlayerControl pc, boolean pcLocked) {
+        if (lastActionTimeMs == 0L) {
+            lastActionTimeMs = now;
+            return;
+        }
+        if (now - lastActionTimeMs < 5000L || now - lastDiagTimeMs < 5000L) return;
+        String diag = AiOverlayResolver.describeActiveUiState(pc, pcLocked,
+                game.getActionQueue() != null && game.getActionQueue().isBusy());
+        if (diag != null) {
+            lastDiagTimeMs = now;
+            System.out.println("[AI-DIAG] " + diag);
         }
     }
 

@@ -5,6 +5,8 @@ import offline.ai.AiDecisionProvider.AiFreeAction;
 import offline.ai.AiDecisionProvider.FreeActionKind;
 import offline.ai.AiStateSerializer.AiBoardSnapshot;
 import offline.ai.AiStateSerializer.LaneSnapshot;
+import open.batoru.catalog.description.DescriptionParser;
+import open.batoru.core.Deck.DeckType;
 import open.batoru.core.Game;
 import open.batoru.core.Game.GamePlayerRole;
 import open.batoru.core.gameplay.CardIndex;
@@ -22,6 +24,7 @@ import open.batoru.data.CardConst.CardType;
 import open.batoru.data.CardConst.UseTiming;
 import open.batoru.data.ability.Ability;
 import open.batoru.data.ability.AbilityCondition.ConditionState;
+import open.batoru.data.ability.SpellAbility;
 import open.batoru.game.GameField;
 import open.batoru.game.PlayerField;
 import open.batoru.game.ZoneSIGNI;
@@ -61,7 +64,7 @@ public final class AiPhaseStrategy {
      */
     public boolean stepIdlePhase(AiBoardSnapshot state) {
         Game game = Game.getCurrentGame();
-        if (game == null || !game.isActiveGame()) return false;
+        if (game == null || game.getGameState() != Game.GameState.IN_PROGRESS) return false;
         GameRules rules = game.getGameRules();
         PlayerControl pc = game.getPlayerControl();
         if (rules == null || pc == null) return false;
@@ -143,8 +146,11 @@ public final class AiPhaseStrategy {
                     } else if (ref.getType() == CardType.SPELL) {
                         int reserve = AiBoardEvaluator.calculateEnerReserve(state, difficulty);
                         if (state.ownEnerTotal > reserve) {
-                            legal.add(new AiFreeAction(FreeActionKind.CAST_SPELL,
-                                    ref.getName(), c3d, ci, null, null, 28.0));
+                            SpellAbility spellAb = SpellAbility.findSpellAbility(ci).orElse(null);
+                            if (spellAb == null || isAbilityUseful(spellAb, state, false, false)) {
+                                legal.add(new AiFreeAction(FreeActionKind.CAST_SPELL,
+                                        ref.getName(), c3d, ci, null, null, 28.0));
+                            }
                         }
                     }
                 }
@@ -157,7 +163,7 @@ public final class AiPhaseStrategy {
                 if (lrigAbilities != null) {
                     for (int i = 0; i < lrigAbilities.size(); i++) {
                         Ability ab = lrigAbilities.get(i);
-                        if (ab == null || !isAbilityConditionOk(ab)) continue;
+                        if (ab == null || !isAbilityUseful(ab, state, false, false)) continue;
                         String key = "LRIG:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                         if (abilityUsesThisTurn.getOrDefault(key, 0) >= 2) continue;
                         double score = scoreLrigDeckAbility(state, ab, false);
@@ -192,7 +198,7 @@ public final class AiPhaseStrategy {
         int reserve = AiBoardEvaluator.calculateEnerReserve(state, difficulty);
         for (int i = 0; i < abs.size(); i++) {
             Ability ab = abs.get(i);
-            if (ab == null || !isAbilityConditionOk(ab)) continue;
+            if (ab == null || !isAbilityUseful(ab, state, false, false)) continue;
             String key = "ACT:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
             if (abilityUsesThisTurn.getOrDefault(key, 0) >= 2) continue;
             // Don't burn all Ener on minor abilities if below reserve (unless lethal)
@@ -221,12 +227,13 @@ public final class AiPhaseStrategy {
         if (difficulty.useLethalAwareness && AiBoardEvaluator.isLethalWindow(state)) {
             List<Ability> lrigAbilities = UtilAbilityAvailableControl.getAvailableLRIGDeckAbilities(UseTiming.ATTACK);
             if (lrigAbilities != null) {
-                for (Ability ab : lrigAbilities) {
-                    if (ab == null) continue;
+                for (int i = 0; i < lrigAbilities.size(); i++) {
+                    Ability ab = lrigAbilities.get(i);
+                    if (ab == null || !isAbilityUseful(ab, state, false, true)) continue;
                     String key = "LRIG_ATK:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 1) continue;
                     legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                            "Attack ARTS/Assist#" + ab.getSourceCardId(), null, null, ab, null, 45.0));
+                            "Attack ARTS/Assist#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, 45.0));
                 }
             }
         }
@@ -242,12 +249,13 @@ public final class AiPhaseStrategy {
         if (AiBoardEvaluator.shouldUseDefensiveCutIn(state, difficulty)) {
             List<Ability> lrigAbilities = UtilAbilityAvailableControl.getAvailableLRIGDeckAbilities(UseTiming.ATTACK);
             if (lrigAbilities != null) {
-                for (Ability ab : lrigAbilities) {
-                    if (ab == null) continue;
+                for (int i = 0; i < lrigAbilities.size(); i++) {
+                    Ability ab = lrigAbilities.get(i);
+                    if (ab == null || !isAbilityUseful(ab, state, true, false)) continue;
                     String key = "LRIG_DEF:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 1) continue;
                     legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                            "Defense ARTS/Assist#" + ab.getSourceCardId(), null, null, ab, null, 60.0));
+                            "Defense ARTS/Assist#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, 60.0));
                 }
             }
         }
@@ -346,6 +354,53 @@ public final class AiPhaseStrategy {
                 pc.onManualPhaseNext();
                 return true;
         }
+    }
+
+    private static boolean isAbilityUseful(Ability ab, AiBoardSnapshot state, boolean isDefenseStep, boolean isAttackPreStep) {
+        if (ab == null) return false;
+        if (!isAbilityConditionOk(ab)) return false;
+        try {
+            boolean hasRec = ab.hasRecollect();
+            boolean recOk = hasRec && ab.isRecollectFulfilled();
+            String rawDesc = getAbilityRawDescription(ab);
+            int ownTrash = getOwnMainTrashCount();
+            return AiBoardEvaluator.isAbilityUsefulForBoard(
+                    state, rawDesc, hasRec, recOk, isDefenseStep, isAttackPreStep, ownTrash);
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private static String getAbilityRawDescription(Ability ab) {
+        try {
+            String cached = ab.getCachedAbilityDescription();
+            if (cached != null && !cached.trim().isEmpty()) return cached;
+        } catch (Exception ignored) {}
+        try {
+            String parsed = DescriptionParser.getAbilityDescription(ab);
+            if (parsed != null && !parsed.trim().isEmpty()) return parsed;
+        } catch (Exception ignored) {}
+        try {
+            Game g = Game.getCurrentGame();
+            CardIndex src = ab.getSourceCardIndex();
+            if (src == null && g != null && g.getIndexRegistry() != null) {
+                src = g.getIndexRegistry().getIndex(ab.getSourceCardId());
+            }
+            if (src != null && src.getCardReference() != null && src.getCardReference().getDescription() != null) {
+                return src.getCardReference().getDescription();
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private static int getOwnMainTrashCount() {
+        try {
+            PlayerField own = UI.getTabGame().getFieldScene().getGameField().getBottomPlayerField();
+            if (own != null && own.getTrashZone(DeckType.MAIN) != null) {
+                return own.getTrashZone(DeckType.MAIN).getTotalCards();
+            }
+        } catch (Exception ignored) {}
+        return 0;
     }
 
     private static boolean isAbilityConditionOk(Ability ab) {

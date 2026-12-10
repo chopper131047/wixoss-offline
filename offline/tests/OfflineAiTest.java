@@ -47,6 +47,7 @@ public final class OfflineAiTest {
         testTargetHintScoring();
         testGuardAndDefenseAwareness();
         testHeuristicDecisionProvider();
+        testAbilityUsefulnessAndRecollect();
         testCompactJsonSerialization();
 
         System.out.println("============================================");
@@ -136,21 +137,60 @@ public final class OfflineAiTest {
     }
 
     private static void testGuardAndDefenseAwareness() {
-        List<LaneSnapshot> oppAttackers = Arrays.asList(
+        List<LaneSnapshot> fullOwnWall = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "W1", 2, 8000, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "W2", 2, 8000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "W3", 2, 8000, false)
+        );
+        List<LaneSnapshot> vanillaOppAttackers = Arrays.asList(
                 new LaneSnapshot(SIGNIZonePosition.LEFT, true, "A1", 3, 12000, false),
                 new LaneSnapshot(SIGNIZonePosition.CENTER, true, "A2", 3, 12000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "A3", 3, 12000, false)
+        );
+        List<LaneSnapshot> lethalAbilityOppAttackers = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Lancer", 3, 12000, false, false, true, false, false, false, 1),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Assassin", 2, 5000, false, false, false, false, true, false, 1),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "OnAtkBanish", 3, 10000, false, false, false, false, false, true, 1)
+        );
+        List<LaneSnapshot> sLancerOpp = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "SLancer", 3, 10000, false, false, false, true, false, false, 1),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, false, "", 0, 0, false),
                 new LaneSnapshot(SIGNIZonePosition.RIGHT, false, "", 0, 0, false)
         );
-        AiBoardSnapshot lowLife = makeBoard(3, 2, 5, 3, Collections.emptyList(), oppAttackers);
-        AiBoardSnapshot healthy = makeBoard(3, 7, 5, 3, Collections.emptyList(), oppAttackers);
+
+        AiBoardSnapshot openLaneLowLife = makeBoard(3, 2, 5, 3, Collections.emptyList(), vanillaOppAttackers);
+        AiBoardSnapshot blockedVanillaLowLife = makeBoard(3, 2, 5, 3, fullOwnWall, vanillaOppAttackers);
+        AiBoardSnapshot blockedAbilitiesBoard = makeBoard(3, 4, 5, 3, fullOwnWall, lethalAbilityOppAttackers);
+        AiBoardSnapshot blockedSLancerLowLife = makeBoard(3, 2, 5, 3, fullOwnWall, sLancerOpp);
+        AiBoardSnapshot healthy = makeBoard(3, 7, 5, 3, Collections.emptyList(), vanillaOppAttackers);
         AiBoardSnapshot lethal = makeBoard(3, 5, 1, 3, Collections.emptyList(), Collections.emptyList());
 
-        assertTrue(AiBoardEvaluator.shouldGuard(lowLife, AiDifficulty.NORMAL), "Normal Guards at 2 Life");
-        assertTrue(!AiBoardEvaluator.shouldGuard(healthy, AiDifficulty.EASY), "Easy skips Guard at 7 Life");
-        assertTrue(AiBoardEvaluator.shouldUseDefensiveCutIn(lowLife, AiDifficulty.HARD), "Hard uses Defensive Cut-In at low life");
-        assertTrue(!AiBoardEvaluator.shouldUseDefensiveCutIn(lowLife, AiDifficulty.EASY), "Easy skips Defensive Cut-In");
-        assertEquals(0, AiBoardEvaluator.calculateEnerReserve(lethal, AiDifficulty.HARD), "Hard drops Ener reserve during lethal window");
-        assertTrue(AiBoardEvaluator.calculateEnerReserve(lowLife, AiDifficulty.HARD) >= 2, "Hard reserves Ener when defending at low life");
+        // Always Guard at any Life Cloth & difficulty
+        assertTrue(AiBoardEvaluator.shouldGuard(openLaneLowLife, AiDifficulty.NORMAL), "Normal Guards at 2 Life");
+        assertTrue(AiBoardEvaluator.shouldGuard(healthy, AiDifficulty.EASY), "Easy always Guards even at 7 Life");
+        assertTrue(AiBoardEvaluator.shouldGuard(healthy, AiDifficulty.HARD), "Hard always Guards even at 7 Life");
+
+        // Defense Cut-In checks real Life Cloth damage threats, not just upright SIGNI count
+        assertEquals(0, AiBoardEvaluator.estimateIncomingSigniDamage(blockedVanillaLowLife),
+                "Blocked vanilla SIGNI deal 0 Life Cloth damage");
+        assertTrue(!AiBoardEvaluator.shouldUseDefensiveCutIn(blockedVanillaLowLife, AiDifficulty.HARD),
+                "Does NOT waste Defense Cut-In when all opposing SIGNI are blocked with 0 damage-through");
+        assertEquals(3, AiBoardEvaluator.estimateIncomingSigniDamage(blockedAbilitiesBoard),
+                "Counts Lancer + Assassin + On-Attack Removal through blockers");
+        assertTrue(AiBoardEvaluator.shouldUseDefensiveCutIn(blockedAbilitiesBoard, AiDifficulty.NORMAL),
+                "Defends when Lancer/Assassin/On-Attack Removal threatens 3 damage");
+        assertEquals(1, AiBoardEvaluator.estimateIncomingSigniDamage(blockedSLancerLowLife),
+                "Counts S-Lancer when opp power >= own blocker power");
+        assertTrue(AiBoardEvaluator.shouldUseDefensiveCutIn(blockedSLancerLowLife, AiDifficulty.NORMAL),
+                "Defends against S-Lancer at 2 Life");
+        assertTrue(AiBoardEvaluator.shouldUseDefensiveCutIn(openLaneLowLife, AiDifficulty.HARD),
+                "Hard uses Defensive Cut-In against open-lane attackers");
+        assertTrue(!AiBoardEvaluator.shouldUseDefensiveCutIn(openLaneLowLife, AiDifficulty.EASY),
+                "Easy skips Defensive Cut-In");
+        assertEquals(0, AiBoardEvaluator.calculateEnerReserve(lethal, AiDifficulty.HARD),
+                "Hard drops Ener reserve during lethal window");
+        assertTrue(AiBoardEvaluator.calculateEnerReserve(openLaneLowLife, AiDifficulty.HARD) >= 2,
+                "Hard reserves Ener when defending at low life");
         System.out.println("[PASS] testGuardAndDefenseAwareness");
     }
 
@@ -178,6 +218,72 @@ public final class OfflineAiTest {
                 Arrays.asList(0, 1), false);
         assertEquals(0, costId, "Picks first payable cost");
         System.out.println("[PASS] testHeuristicDecisionProvider");
+    }
+
+    private static void testAbilityUsefulnessAndRecollect() {
+        List<LaneSnapshot> weakOppLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "WeakSIGNI", 1, 3000, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, false, "", 0, 0, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, false, "", 0, 0, false)
+        );
+        List<LaneSnapshot> strongOppLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "BossSIGNI", 3, 12000, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, false, "", 0, 0, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, false, "", 0, 0, false)
+        );
+        AiBoardSnapshot mainWeak = makeBoard(2, 5, 5, 4, Collections.emptyList(), weakOppLanes);
+        AiBoardSnapshot mainStrong = makeBoard(2, 5, 5, 4, Collections.emptyList(), strongOppLanes);
+        AiBoardSnapshot defBoard = new AiBoardSnapshot(4, GamePhase.ATTACK_DEF, false, false,
+                2, 6.0, 2, "GREEN", false, 3, 5, 4, 4, 22, 22, 4, 3,
+                new EnumMap<>(CardColor.class), Collections.emptyList(), strongOppLanes);
+        AiBoardSnapshot turn1Board = new AiBoardSnapshot(1, GamePhase.MAIN, true, false,
+                1, 2.0, 1, "GREEN", false, 7, 7, 4, 5, 30, 30, 1, 0,
+                new EnumMap<>(CardColor.class), Collections.emptyList(), Collections.emptyList());
+
+        // 1. WX26-P2-007 Gigantic Salvo (Recollect-only!) -> blocked when Recollect < 4, allowed when >= 4
+        String giganticSalvo = "&E4 or more@0 Target your center LRIG, and until end of turn, it gains:@>@A @[Exceed 1]@: ...";
+        assertTrue(!AiBoardEvaluator.isAbilityUsefulForBoard(mainWeak, giganticSalvo, true, false, false, false, 3),
+                "WX26-P2-007 blocked when Recollect < 4");
+        assertTrue(AiBoardEvaluator.isAbilityUsefulForBoard(mainWeak, giganticSalvo, true, true, false, false, 3),
+                "WX26-P2-007 allowed when Recollect >= 4");
+
+        // 2. WX26-P1-008 Veggie Barrier (has base modes before &E4) -> allowed even when Recollect < 4
+        String veggieBarrier = "@[@|Choose 1 of the following:|@]@\n$$1 Target 1 of your opponent's LRIG or SIGNI, and this turn, the next time it attacks, disable that attack.\n$$2 Shuffle all cards from your trash into the deck, and [[Ener Charge 2]].\n&E4 or more@0 Additionally...";
+        assertTrue(AiBoardEvaluator.isAbilityUsefulForBoard(defBoard, veggieBarrier, true, false, true, false, 3),
+                "WX26-P1-008 allowed when Recollect < 4 because it has base modes");
+
+        // 3. Modal choice scoring on WX26-P1-008 during ATTACK_DEF -> picks Mode 1 (disable attack) over Mode 2
+        AiDecisionProvider ai = new HeuristicDecisionProvider(AiDifficulty.HARD, new Random(1L));
+        List<String> veggieModes = Arrays.asList(
+                "Target 1 of your opponent's LRIG or SIGNI, and this turn, the next time it attacks, disable that attack.",
+                "Shuffle all cards from your trash into the deck, and Ener Charge 2."
+        );
+        List<Integer> pickedMode = ai.chooseModeIndices(defBoard,
+                new AiPromptContext(PromptKind.CHOICE_MODE, "Choose Mode", "", null, false), veggieModes, 1, 1);
+        assertEquals(Collections.singletonList(0), pickedMode, "Veggie Barrier picks Disable Attack in ATTACK_DEF");
+
+        // 4. Learning from the Past (power 10000 or more, Recollect < 4) -> blocked vs 3000 SIGNI, allowed vs 12000 SIGNI
+        String learningPast = "Target 1 of your opponent's SIGNI with power 10000 or more, and banish it.\n&E4 or more@0 Additionally, block damage.";
+        assertTrue(!AiBoardEvaluator.isAbilityUsefulForBoard(mainWeak, learningPast, true, false, true, false, 0),
+                "Power >= 10000 removal blocked when opp max power is 3000");
+        assertTrue(AiBoardEvaluator.isAbilityUsefulForBoard(mainStrong, learningPast, true, false, true, false, 0),
+                "Power >= 10000 removal allowed when opp has 12000 SIGNI");
+
+        // 5. Prayer for Divine Blessings -> blocked on AI's own ATTACK_PRE, allowed on ATTACK_DEF
+        String prayer = "While using this ARTS, you may put 1 green ARTS... This turn, the next time you would be damaged and the next time after that, instead you aren't damaged.";
+        assertTrue(!AiBoardEvaluator.isAbilityUsefulForBoard(mainStrong, prayer, false, false, false, true, 0),
+                "Pure damage-block ARTS blocked during AI's own ATTACK_PRE");
+        assertTrue(AiBoardEvaluator.isAbilityUsefulForBoard(defBoard, prayer, false, false, true, false, 0),
+                "Pure damage-block ARTS allowed during ATTACK_DEF");
+
+        // 6. Optional Lancer Enter buff (WX26-P1-099) skipped on Turn 1 going first
+        boolean turn1Lancer = ai.chooseYesNo(turn1Board, new AiPromptContext(
+                PromptKind.CHOICE_YES_NO, "Activate effect?",
+                "Put 1 Cooking SIGNI from your ener zone into the trash: Until end of turn, this SIGNI gains Lancer (SIGNI with power 3000 or less).",
+                null, true));
+        assertTrue(!turn1Lancer, "Declines paying Ener for Lancer on Turn 1 going first");
+
+        System.out.println("[PASS] testAbilityUsefulnessAndRecollect");
     }
 
     private static void testCompactJsonSerialization() {

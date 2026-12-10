@@ -1,15 +1,26 @@
 package offline.ai;
 
+import open.batoru.catalog.description.DescriptionParser;
 import open.batoru.core.Game;
 import open.batoru.core.Game.GamePlayerRole;
 import open.batoru.core.gameplay.CardIndex;
+import open.batoru.core.gameplay.GameConst.AttackModifierFlag;
 import open.batoru.core.gameplay.GameConst.CardLocation;
 import open.batoru.core.gameplay.GameConst.CardStateFlag;
+import open.batoru.core.gameplay.GameConst.GameEventId;
 import open.batoru.core.gameplay.GameConst.GamePhase;
 import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
 import open.batoru.core.gameplay.GameRules;
 import open.batoru.data.Card;
 import open.batoru.data.CardConst.CardColor;
+import open.batoru.data.ability.Ability;
+import open.batoru.data.ability.AutoAbility;
+import open.batoru.data.ability.stock.StockAbility;
+import open.batoru.data.ability.stock.StockAbilityAssassin;
+import open.batoru.data.ability.stock.StockAbilityDoubleCrush;
+import open.batoru.data.ability.stock.StockAbilityLancer;
+import open.batoru.data.ability.stock.StockAbilitySLancer;
+import open.batoru.data.ability.stock.StockAbilityTripleCrush;
 import open.batoru.game.GameField;
 import open.batoru.game.PlayerField;
 import open.batoru.game.ZoneSIGNI;
@@ -35,14 +46,32 @@ public final class AiStateSerializer {
         public final int level;
         public final double power;
         public final boolean downed;
+        public final boolean cantAttack;
+        public final boolean hasLancer;
+        public final boolean hasSLancer;
+        public final boolean hasAssassin;
+        public final boolean hasOnAttackRemoval;
+        public final int crushDamage;
 
         public LaneSnapshot(SIGNIZonePosition pos, boolean occupied, String name, int level, double power, boolean downed) {
+            this(pos, occupied, name, level, power, downed, false, false, false, false, false, 1);
+        }
+
+        public LaneSnapshot(SIGNIZonePosition pos, boolean occupied, String name, int level, double power, boolean downed,
+                            boolean cantAttack, boolean hasLancer, boolean hasSLancer,
+                            boolean hasAssassin, boolean hasOnAttackRemoval, int crushDamage) {
             this.pos = pos;
             this.occupied = occupied;
             this.name = name != null ? name : "";
             this.level = level;
             this.power = power;
             this.downed = downed;
+            this.cantAttack = cantAttack;
+            this.hasLancer = hasLancer;
+            this.hasSLancer = hasSLancer;
+            this.hasAssassin = hasAssassin;
+            this.hasOnAttackRemoval = hasOnAttackRemoval;
+            this.crushDamage = Math.max(1, crushDamage);
         }
     }
 
@@ -177,6 +206,12 @@ public final class AiStateSerializer {
                       .append(",\"lv\":").append(l.level)
                       .append(",\"pwr\":").append((int) l.power)
                       .append(",\"down\":").append(l.downed);
+                    if (l.cantAttack) sb.append(",\"cantAtk\":true");
+                    if (l.hasLancer) sb.append(",\"lancer\":true");
+                    if (l.hasSLancer) sb.append(",\"sLancer\":true");
+                    if (l.hasAssassin) sb.append(",\"assassin\":true");
+                    if (l.hasOnAttackRemoval) sb.append(",\"atkRem\":true");
+                    if (l.crushDamage > 1) sb.append(",\"crush\":").append(l.crushDamage);
                 }
                 sb.append("}");
             }
@@ -267,16 +302,75 @@ public final class AiStateSerializer {
             ZoneSIGNI z = pf.getSIGNIZone(pos);
             if (z != null && z.getTopCard() != null && z.getTopCard().getCardIndex() != null) {
                 CardIndex ci = z.getTopCard().getCardIndex();
+                Card.IndexedInstance inst = ci.getIndexedInstance();
                 String name = ci.getCardReference() != null ? ci.getCardReference().getName() : "";
-                int lv = ci.getIndexedInstance() != null ? ci.getIndexedInstance().getLevel().getValue() : 0;
-                double pwr = ci.getIndexedInstance() != null ? ci.getIndexedInstance().getPower().getValue() : 0;
-                boolean down = ci.getIndexedInstance() != null && ci.getIndexedInstance().isState(CardStateFlag.DOWNED);
-                list.add(new LaneSnapshot(pos, true, name, lv, pwr, down));
+                int lv = inst != null ? inst.getLevel().getValue() : 0;
+                double pwr = inst != null ? inst.getPower().getValue() : 0;
+                boolean down = inst != null && inst.isState(CardStateFlag.DOWNED);
+
+                int atkFlags = (inst != null && inst.getAttackModifierFlags() != null)
+                        ? inst.getAttackModifierFlags().getValue() : 0;
+                boolean cantAttack = (atkFlags & AttackModifierFlag.CANT_ATTACK) != 0;
+                boolean hasAssassin = (atkFlags & AttackModifierFlag.ASSASSIN) != 0;
+                boolean hasLancer = false;
+                boolean hasSLancer = false;
+                boolean hasOnAttackRemoval = false;
+                int crushDamage = 1;
+                if ((atkFlags & AttackModifierFlag.TRIPLE_CRUSH) != 0) crushDamage = 3;
+                else if ((atkFlags & AttackModifierFlag.DOUBLE_CRUSH) != 0) crushDamage = 2;
+
+                if (inst != null && inst.getAbilityList() != null) {
+                    for (Ability ab : inst.getAbilityList()) {
+                        if (ab == null || ab.isDisabled()) continue;
+                        StockAbility stock = ab.getSourceStockAbility();
+                        if (stock instanceof StockAbilitySLancer) {
+                            hasSLancer = true;
+                        } else if (stock instanceof StockAbilityLancer) {
+                            hasLancer = true;
+                        } else if (stock instanceof StockAbilityAssassin) {
+                            hasAssassin = true;
+                        } else if (stock instanceof StockAbilityTripleCrush) {
+                            crushDamage = Math.max(crushDamage, 3);
+                        } else if (stock instanceof StockAbilityDoubleCrush) {
+                            crushDamage = Math.max(crushDamage, 2);
+                        }
+
+                        if (!hasOnAttackRemoval && ab instanceof AutoAbility && ab.getActiveEvent() == GameEventId.ATTACK) {
+                            if (looksLikeAttackRemovalOrDamage(ab)) {
+                                hasOnAttackRemoval = true;
+                            }
+                        }
+                    }
+                }
+
+                list.add(new LaneSnapshot(pos, true, name, lv, pwr, down,
+                        cantAttack, hasLancer, hasSLancer, hasAssassin, hasOnAttackRemoval, crushDamage));
             } else {
                 list.add(new LaneSnapshot(pos, false, "", 0, 0, false));
             }
         }
         return list;
+    }
+
+    private static boolean looksLikeAttackRemovalOrDamage(Ability ab) {
+        String desc = null;
+        try {
+            desc = ab.getCachedAbilityDescription();
+        } catch (Exception ignored) {}
+        if (desc == null || desc.trim().isEmpty()) {
+            try {
+                desc = DescriptionParser.getAbilityDescription(ab);
+            } catch (Exception ignored) {}
+        }
+        if (desc == null || desc.isEmpty()) return false;
+        String d = desc.toLowerCase();
+        return d.contains("banish") || d.contains("trash") || d.contains("return")
+                || d.contains("to their hand") || d.contains("to the hand")
+                || d.contains("ener zone") || d.contains("bottom of") || d.contains("top of")
+                || d.contains("power -") || d.contains("gets -") || d.contains("crush")
+                || d.contains("バニッシュ") || d.contains("トラッシュ") || d.contains("手札に戻")
+                || d.contains("エナゾーンに置") || d.contains("クラッシュ")
+                || d.contains("破坏") || d.contains("废弃") || d.contains("击溃");
     }
 
     public static AiDecisionProvider.AiCardOption toCardOption(int idx, Card3D c3d, CardIndex ci) {

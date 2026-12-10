@@ -3,6 +3,8 @@ package offline.ai;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
+import javafx.scene.control.ListView;
+import javafx.scene.control.RadioButton;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.HBox;
@@ -28,6 +30,7 @@ import open.batoru.core.gameplay.pickers.ZonePicker;
 import open.batoru.data.Card;
 import open.batoru.data.CardConst.CardColor;
 import open.batoru.data.ability.Ability;
+import open.batoru.data.ability.AbilityConst.ChoiceLogic;
 import open.batoru.game.FieldZone;
 import open.batoru.game.FieldZoneEnerGroup;
 import open.batoru.game.GameField;
@@ -86,6 +89,57 @@ public final class AiOverlayResolver {
     }
 
     @SuppressWarnings("unchecked")
+    public static String describeActiveUiState(PlayerControl pc, boolean pcLocked, boolean aqBusy) {
+        try {
+            Field f = OverlayWindow.class.getDeclaredField("displayedWindows");
+            f.setAccessible(true);
+            Map<String, OverlayWindow> map = (Map<String, OverlayWindow>) f.get(null);
+            Picker<?> picker = (pc != null) ? pc.getCurrentPicker() : null;
+            List<OverlayWindow> actionable = getDisplayedWindows();
+            if (actionable.isEmpty() && picker == null) return null;
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("pcLocked=").append(pcLocked).append(", aqBusy=").append(aqBusy);
+            sb.append(", picker=").append(picker != null
+                    ? (picker.getClass().getSimpleName() + "(locked=" + isPickerLocked(picker) + ")") : "null");
+            sb.append(", rawWindows=[");
+            if (map != null) {
+                boolean first = true;
+                for (Map.Entry<String, OverlayWindow> e : map.entrySet()) {
+                    if (!first) sb.append("; ");
+                    first = false;
+                    OverlayWindow w = e.getValue();
+                    if (w == null) {
+                        sb.append(e.getKey()).append("=null");
+                        continue;
+                    }
+                    Boolean isInfo = getField(w, "isInformationWindow", Boolean.class);
+                    sb.append(e.getKey()).append(":").append(w.getClass().getSimpleName())
+                      .append("(vis=").append(w.isVisible())
+                      .append(",locked=").append(w.isLocked())
+                      .append(",info=").append(isInfo)
+                      .append(",btns=").append(w.getTotalButtons()).append("{");
+                    for (int i = 0; i < w.getTotalButtons(); i++) {
+                        try {
+                            Button b = w.getButton(i);
+                            if (i > 0) sb.append(",");
+                            sb.append(i).append(":").append(b.getText())
+                              .append("(v=").append(b.isVisible()).append(",d=").append(b.isDisabled()).append(")");
+                        } catch (Exception ex) {
+                            sb.append(i).append(":err");
+                        }
+                    }
+                    sb.append("})");
+                }
+            }
+            sb.append("]");
+            return sb.toString();
+        } catch (Exception e) {
+            return "diag-error: " + e;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
     public static List<OverlayWindow> getDisplayedWindows() {
         try {
             Field f = OverlayWindow.class.getDeclaredField("displayedWindows");
@@ -95,6 +149,11 @@ public final class AiOverlayResolver {
             List<OverlayWindow> out = new ArrayList<>();
             for (OverlayWindow w : map.values()) {
                 if (w != null && w.isVisible()) {
+                    // Skip pure information-only windows and picker-linked companion OverlayWindowCardList
+                    // (e.g. ActionManualTargetCard from Looked/Trash opens BOTH OverlayWindowCard + companion OverlayWindowCardList)
+                    Boolean isInfo = getField(w, "isInformationWindow", Boolean.class);
+                    if (Boolean.TRUE.equals(isInfo)) continue;
+                    if (w instanceof OverlayWindowCardList && ((OverlayWindowCardList) w).getPicker() != null) continue;
                     out.add(w);
                 }
             }
@@ -115,21 +174,32 @@ public final class AiOverlayResolver {
 
         // 1. Handle top visible OverlayWindow (prefer WarnConfirmation if stacked on top)
         if (!windows.isEmpty()) {
+            // Note: OverlayWindow.displayedWindows is a HashMap (unordered).
+            // Prioritize WarnConfirmation first, then active OverlayWindowCard over companion OverlayWindowCardList (e.g. "under..." Acce/Charm viewer).
             OverlayWindow target = windows.get(windows.size() - 1);
             for (OverlayWindow w : windows) {
                 if (w instanceof OverlayWindowWarnConfirmation) {
                     target = w;
                     break;
                 }
+                if (w instanceof OverlayWindowCard && !(target instanceof OverlayWindowCard)) {
+                    target = w;
+                }
             }
-            if (target.isLocked()) return false;
+            // Note: OverlayWindowChoice.lockOptions() calls setLocked(true) and then re-enables ONLY buttonNo
+            // (or confirmButton) when an optional cost cannot be paid privately. Allow handling if an enabled visible button exists!
+            if (isWindowLockedForInput(target)) return false;
             return handleWindow(target, activePicker, state);
         }
 
-        // 2. Handle standalone Picker without an OverlayWindow (e.g., ControlPutSIGNIOnFieldProcedure ZonePicker)
+        // 2. Handle standalone Picker without an OverlayWindow
+        //    (e.g., ControlPutSIGNIOnFieldProcedure ZonePicker, or ActionManualTargetCard with AUTO_CONFIRM_TARGETS=1)
         if (activePicker != null && !isPickerLocked(activePicker)) {
             if (activePicker instanceof ZonePicker) {
                 return handleZonePicker((ZonePicker) activePicker, null, state);
+            }
+            if (activePicker instanceof CardPicker) {
+                return handleCardPicker((CardPicker) activePicker, null, state, "", "");
             }
         }
         return false;
@@ -167,7 +237,7 @@ public final class AiOverlayResolver {
             return handleLifeBurst((OverlayWindowEffectDecideLifeBurst) w);
         }
         if (w instanceof OverlayWindowEffectReorder) {
-            return fireConfirmIfEnabled(w, "EffectReorder");
+            return handleEffectReorder((OverlayWindowEffectReorder) w);
         }
         if (w instanceof OverlayWindowEffectActivateAction) {
             return handleActivateActionWindow((OverlayWindowEffectActivateAction) w);
@@ -198,8 +268,16 @@ public final class AiOverlayResolver {
     private boolean handleWarnConfirmation(OverlayWindowWarnConfirmation w, AiBoardSnapshot state, String title, String desc) {
         AiPromptContext ctx = new AiPromptContext(PromptKind.CHOICE_YES_NO, "warn " + title, desc, null, true);
         boolean yes = provider.chooseYesNo(state, ctx);
-        Button btn = yes ? w.getConfirmButton() : (w.getTotalButtons() > 0 ? w.getButton(0) : w.getConfirmButton());
-        if (btn != null && !btn.isDisabled()) {
+        Button noBtn = null;
+        for (int i = 0; i < w.getTotalButtons(); i++) {
+            Button b = w.getButton(i);
+            if (b != null && b != w.getConfirmButton()) {
+                noBtn = b;
+                break;
+            }
+        }
+        Button btn = yes ? w.getConfirmButton() : (noBtn != null ? noBtn : w.getConfirmButton());
+        if (isClickableButton(btn)) {
             log("WarnConfirmation -> " + (yes ? "YES" : "NO"));
             btn.fire();
             return true;
@@ -208,25 +286,51 @@ public final class AiOverlayResolver {
     }
 
     private boolean handleYesNoWindow(OverlayWindowChoice w, AiBoardSnapshot state, String title, String desc) {
+        String effectiveDesc = (desc != null && !desc.isEmpty()) ? desc : extractNodeText(w.getContentNode());
         PromptKind kind = (state != null && state.guardStep) ? PromptKind.GUARD_YES_NO : PromptKind.CHOICE_YES_NO;
-        AiPromptContext ctx = new AiPromptContext(kind, title, desc, null, true);
+        AiPromptContext ctx = new AiPromptContext(kind, title, effectiveDesc, null, true);
         boolean yes = provider.chooseYesNo(state, ctx);
         Button btnYes = getField(w, "buttonYes", Button.class);
         Button btnNo = getField(w, "buttonNo", Button.class);
-        Button target = yes ? (btnYes != null ? btnYes : w.getConfirmButton())
-                            : (btnNo != null ? btnNo : (w.getTotalButtons() > 0 ? w.getButton(0) : w.getConfirmButton()));
-        if (target != null && !target.isDisabled()) {
-            log("Choice (" + kind + ") -> " + (yes ? "YES" : "NO"));
-            target.fire();
-            return true;
+
+        // Standard Yes/No prompt
+        if (btnYes != null || btnNo != null) {
+            Button primary = yes ? btnYes : btnNo;
+            Button alternate = yes ? btnNo : btnYes;
+            if (isClickableButton(primary)) {
+                log("Choice (" + kind + ") -> " + (yes ? "YES" : "NO"));
+                primary.fire();
+                return true;
+            }
+            // e.g. OverlayWindowChoice.lockOptions() disables Yes and only leaves No enabled
+            if (isClickableButton(alternate)) {
+                log("Choice (" + kind + ", locked-fallback) -> " + (yes ? "NO" : "YES"));
+                alternate.fire();
+                return true;
+            }
         }
-        return fireConfirmIfEnabled(w, "OverlayWindowChoice");
+        // Custom multi-option ActionManualChoice (buttonYes/buttonNo are null, confirmButton at index 0 is hidden)
+        if (fireConfirmIfEnabled(w, "OverlayWindowChoice")) return true;
+        return fireFirstEnabledButton(w);
     }
 
     private boolean handleChoiceByRef(OverlayWindowChoiceByRef w, AiBoardSnapshot state, String title, String desc) {
-        AiPromptContext ctx = new AiPromptContext(PromptKind.CHOICE_YES_NO, title, desc, null, true);
+        String effectiveDesc = (desc != null && !desc.isEmpty()) ? desc : extractNodeText(w.getContentNode());
+        AiPromptContext ctx = new AiPromptContext(PromptKind.CHOICE_YES_NO, title, effectiveDesc, null, true);
         boolean yes = provider.chooseYesNo(state, ctx);
-        if (yes && fireConfirmIfEnabled(w, "ChoiceByRef(YES)")) return true;
+        // OverlayWindowChoiceByRef hides buttonConfirm (index 0) and places option buttons at 1..N-1
+        List<Button> visibleOptions = new ArrayList<>();
+        for (int i = 0; i < w.getTotalButtons(); i++) {
+            Button b = w.getButton(i);
+            if (isClickableButton(b)) visibleOptions.add(b);
+        }
+        if (!visibleOptions.isEmpty()) {
+            Button target = (yes || visibleOptions.size() < 2) ? visibleOptions.get(0) : visibleOptions.get(1);
+            log("ChoiceByRef -> " + target.getText());
+            target.fire();
+            return true;
+        }
+        if (fireConfirmIfEnabled(w, "ChoiceByRef")) return true;
         return fireFirstEnabledButton(w);
     }
 
@@ -255,34 +359,93 @@ public final class AiOverlayResolver {
         Integer maxObj = getField(w, "maxPicks", Integer.class);
         int minPicks = minObj != null ? minObj : 1;
         int maxPicks = maxObj != null ? maxObj : minPicks;
+        HBox additionalCostRow = getField(w, "contentAdditionalCost", HBox.class);
 
-        List<CheckBox> enabledBoxes = new ArrayList<>();
+        // In Open!batoru, OverlayWindowChoiceMode adds each mode as a clickable HBox inside getContentNode()
+        // (disabled modes have opacity 0.75 and onMouseClicked == null; contentAdditionalCost also has no click handler).
+        List<HBox> enabledRows = new ArrayList<>();
         List<String> labels = new ArrayList<>();
-        collectCheckBoxes(w.getContentNode(), enabledBoxes, labels);
-
-        AiPromptContext ctx = new AiPromptContext(PromptKind.CHOICE_MODE, title, desc, null, minPicks == 0);
-        List<Integer> picks = provider.chooseModeIndices(state, ctx, labels, minPicks, maxPicks);
-        for (int idx : picks) {
-            if (idx >= 0 && idx < enabledBoxes.size()) {
-                CheckBox cb = enabledBoxes.get(idx);
-                if (!cb.isSelected()) {
-                    cb.fire();
+        if (w.getContentNode() != null) {
+            for (Node child : w.getContentNode().getChildren()) {
+                if (child instanceof HBox && child != additionalCostRow && child.getOnMouseClicked() != null) {
+                    HBox row = (HBox) child;
+                    enabledRows.add(row);
+                    String rowText = extractNodeText(row);
+                    labels.add(!rowText.isEmpty() ? rowText : ("Mode " + enabledRows.size()));
                 }
             }
         }
-        if (fireConfirmIfEnabled(w, "ChoiceMode")) return true;
-        // Fallback: click first unchecked enabled boxes until confirm enables
-        for (CheckBox cb : enabledBoxes) {
-            if (!cb.isSelected()) {
-                cb.fire();
-                if (fireConfirmIfEnabled(w, "ChoiceMode(fallback)")) return true;
+
+        if (enabledRows.isEmpty()) {
+            if (fireConfirmIfEnabled(w, "ChoiceMode(noRows)")) return true;
+            return fireFirstEnabledButton(w);
+        }
+
+        AiPromptContext ctx = new AiPromptContext(PromptKind.CHOICE_MODE, title, desc, null, minPicks == 0);
+        List<Integer> picks = provider.chooseModeIndices(state, ctx, labels, minPicks, maxPicks);
+        log("ChoiceMode (enabled=" + enabledRows.size() + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + picks);
+
+        List<HBox> clickedRows = new ArrayList<>();
+        for (int idx : picks) {
+            if (!w.isVisible() || w.isLocked()) return true; // minPicks==1 && maxPicks==1 auto-confirms on click!
+            if (idx >= 0 && idx < enabledRows.size()) {
+                HBox row = enabledRows.get(idx);
+                if (!clickedRows.contains(row)) {
+                    fireClick(row);
+                    clickedRows.add(row);
+                }
             }
         }
+
+        if (!w.isVisible() || w.isLocked()) return true;
+        if (fireConfirmIfEnabled(w, "ChoiceMode")) return true;
+
+        // If additional mode cost (ModalChoiceSupport) made confirm disabled, unclick excess modes back down to minPicks
+        for (int i = clickedRows.size() - 1; i >= minPicks && i >= 0; i--) {
+            if (!w.isVisible() || w.isLocked()) return true;
+            if (isClickableButton(w.getConfirmButton())) break;
+            fireClick(clickedRows.get(i));
+            clickedRows.remove(i);
+        }
+        if (!w.isVisible() || w.isLocked()) return true;
+        if (fireConfirmIfEnabled(w, "ChoiceMode(trimCost)")) return true;
+
+        // If still under minPicks, click remaining unclicked enabled rows until confirm enables or auto-confirms
+        for (HBox row : enabledRows) {
+            if (!w.isVisible() || w.isLocked()) return true;
+            if (isClickableButton(w.getConfirmButton())) break;
+            if (!clickedRows.contains(row)) {
+                fireClick(row);
+                clickedRows.add(row);
+            }
+        }
+        if (!w.isVisible() || w.isLocked()) return true;
+        if (fireConfirmIfEnabled(w, "ChoiceMode(fillMin)")) return true;
+
+        // Repeatable modal choices (choiceRepeatTracker != null): if fewer unique rows than minPicks, click enabled CheckBoxes
+        List<CheckBox> repeatBoxes = new ArrayList<>();
+        collectCheckBoxes(w.getContentNode(), repeatBoxes, new ArrayList<>());
+        for (CheckBox cb : repeatBoxes) {
+            if (!w.isVisible() || w.isLocked()) return true;
+            if (isClickableButton(w.getConfirmButton())) break;
+            if (!cb.isSelected()) {
+                cb.fire();
+            }
+        }
+        if (!w.isVisible() || w.isLocked()) return true;
+        if (fireConfirmIfEnabled(w, "ChoiceMode(repeat)")) return true;
         return fireFirstEnabledButton(w);
     }
 
+    @SuppressWarnings("unchecked")
     private boolean handleCardCatalog(OverlayWindowCardCatalog w, AiBoardSnapshot state, String title, String desc) {
         List<Card> list = w.getSortingList();
+        if (list == null || list.isEmpty()) {
+            ListView<Card> lv = getField(w, "listView", ListView.class);
+            if (lv != null && lv.getItems() != null && !lv.getItems().isEmpty()) {
+                list = new ArrayList<>(lv.getItems());
+            }
+        }
         Integer minObj = getField(w, "minPicks", Integer.class);
         int minPicks = minObj != null ? Math.max(1, minObj) : 1;
         if (list == null || list.isEmpty()) return fireConfirmIfEnabled(w, "CardCatalog(empty)");
@@ -352,68 +515,176 @@ public final class AiOverlayResolver {
         return 0;
     }
 
+    private boolean handleEffectReorder(OverlayWindowEffectReorder w) {
+        // Mode 1: REORDER_AT_ONCE=1 -> Confirm button is visible & enabled
+        if (fireConfirmIfEnabled(w, "EffectReorder")) return true;
+
+        // Mode 2: REORDER_AT_ONCE=0 (default) -> Confirm button is hidden; clicking an effect HBox picks it to resolve next
+        VBox scrollContent = getField(w, "scrollContent", VBox.class);
+        if (scrollContent != null) {
+            for (Node child : scrollContent.getChildren()) {
+                if (child != null && child.getOnMouseClicked() != null) {
+                    log("EffectReorder -> clicking first effect entry");
+                    fireClick(child);
+                    return true;
+                }
+            }
+        }
+        // Fallback: fire hidden confirm button directly if enabled (keeps current order)
+        Button confirm = w.getConfirmButton();
+        if (confirm != null && !confirm.isDisabled()) {
+            log("EffectReorder -> firing confirm directly");
+            confirm.fire();
+            return true;
+        }
+        return fireFirstEnabledButton(w);
+    }
+
     private boolean handleChoiceEffect(OverlayWindowChoiceEffect w) {
+        // OverlayWindowEffectUseOverride hides Confirm button when mandatory (canSkip=false);
+        // invoking the handler directly resolves both mandatory and optional overrides cleanly.
+        if (w.getOnAbilityChosenHandler() != null) {
+            log("ChoiceEffect (" + w.getClass().getSimpleName() + ") -> idx=0");
+            w.getOnAbilityChosenHandler().handle(0);
+            return true;
+        }
         if (fireConfirmIfEnabled(w, "ChoiceEffect")) return true;
         return fireFirstEnabledButton(w);
     }
 
     @SuppressWarnings("unchecked")
     private boolean handleEnerCostWindow(OverlayWindowEnerCost w, Picker<?> activePicker, AiBoardSnapshot state, boolean isGrow) {
-        // 1. If confirm button is ALREADY enabled (0-cost grow or coin-cost grow), confirm right away!
-        if (w.getConfirmButton() != null && !w.getConfirmButton().isDisabled()) {
+        // 0. When Grow has no higher-level LRIG candidate (cardIndexNextLRIG == null, e.g. already Lv3 with ARTS left),
+        // ActionManualGrow calls window.hideConfirmButton() while leaving buttonConfirm enabled!
+        // Firing a hidden confirm button sends "!2" and crashes ActionGrow with NPE; we MUST click Skip.
+        if (isGrow && w instanceof OverlayWindowGrow
+                && (w.getConfirmButton() == null || !w.getConfirmButton().isVisible())) {
+            Button skip = ((OverlayWindowGrow) w).getSkipButton();
+            if (isClickableButton(skip)) {
+                log("Grow -> skip (no next LRIG / confirm hidden)");
+                skip.fire();
+                return true;
+            }
+        }
+
+        // 1. If confirm button is ALREADY visible & enabled (0-cost grow or coin-cost grow), confirm right away!
+        if (isClickableButton(w.getConfirmButton())) {
             log((isGrow ? "Grow" : "EnerPay") + " -> 0-cost/ready confirm");
             w.getConfirmButton().fire();
             return true;
         }
 
-        // 2. Solve Ener payment via EnerColorPicker
+        // 2. Solve Ener payment via EnerColorPicker (supporting multiple cost options via listRadioButtons + multi-color backtracking)
         EnerColorPicker enerPicker = (activePicker instanceof EnerColorPicker) ? (EnerColorPicker) activePicker : null;
-        List<FieldZoneEnerGroup> groups = getField(w, "listEnerGroups", List.class);
-        if (enerPicker != null && groups != null && !groups.isEmpty()) {
-            // Sort ener groups: prefer paying surplus colors (not Center LRIG color unless needed)
-            CardColor lrigColor = AiBoardEvaluator.parseColor(state.ownLrigColor);
-            List<FieldZoneEnerGroup> ordered = new ArrayList<>(groups);
-            ordered.sort(Comparator.comparingInt(g -> {
-                CardColor c = getPrimaryEnerGroupColor(g);
-                if (c == CardColor.COLORLESS) return 0;
-                if (c != lrigColor) return 1;
-                return 2;
-            }));
+        List<RadioButton> radioButtons = getField(w, "listRadioButtons", List.class);
+        int totalOptions = (radioButtons != null && !radioButtons.isEmpty()) ? radioButtons.size() : 1;
 
-            // Pass 1: try picking colored ener icons first (satisfies specific color requirements)
-            for (int pass = 0; pass < 2; pass++) {
-                for (FieldZoneEnerGroup grp : ordered) {
-                    if (w.getConfirmButton() != null && !w.getConfirmButton().isDisabled()) break;
-                    if (grp.getSelectedEnerColor() != null) continue;
-                    List<EnerColor> colors = grp.getEnerColorsList();
-                    if (colors == null) continue;
-                    for (EnerColor ec : colors) {
-                        if (ec == null || ec.isLocked()) continue;
-                        boolean isColorless = (ec.getColor() == CardColor.COLORLESS);
-                        if (pass == 0 && isColorless) continue;
-                        enerPicker.pick(ec);
-                        if (grp.getSelectedEnerColor() != null) break;
-                    }
+        for (int optIdx = 0; optIdx < totalOptions; optIdx++) {
+            if (radioButtons != null && !radioButtons.isEmpty()) {
+                RadioButton rb = radioButtons.get(optIdx);
+                if (rb == null || rb.isDisabled()) continue;
+                if (!rb.isSelected()) {
+                    rb.setSelected(true);
+                }
+                if (isClickableButton(w.getConfirmButton())) {
+                    log((isGrow ? "Grow" : "EnerPay") + " -> option#" + optIdx + " ready confirm");
+                    w.getConfirmButton().fire();
+                    return true;
                 }
             }
 
-            if (w.getConfirmButton() != null && !w.getConfirmButton().isDisabled()) {
-                log((isGrow ? "Grow" : "EnerPay") + " -> paid Ener & confirm");
-                w.getConfirmButton().fire();
-                return true;
+            List<FieldZoneEnerGroup> groups = getField(w, "listEnerGroups", List.class);
+            if (enerPicker != null && groups != null && !groups.isEmpty()) {
+                // Sort ener groups: prefer paying surplus colors (not Center LRIG color unless needed)
+                CardColor lrigColor = AiBoardEvaluator.parseColor(state.ownLrigColor);
+                List<FieldZoneEnerGroup> ordered = new ArrayList<>(groups);
+                ordered.sort(Comparator.comparingInt(g -> {
+                    CardColor c = getPrimaryEnerGroupColor(g);
+                    if (c == CardColor.COLORLESS) return 0;
+                    if (c != lrigColor) return 1;
+                    return 2;
+                }));
+
+                // Greedy pass: try colored ener icons first, then colorless
+                clearEnerSelections(enerPicker, ordered);
+                for (int pass = 0; pass < 2; pass++) {
+                    for (FieldZoneEnerGroup grp : ordered) {
+                        if (isClickableButton(w.getConfirmButton())) break;
+                        if (grp.getSelectedEnerColor() != null) continue;
+                        List<EnerColor> colors = grp.getEnerColorsList();
+                        if (colors == null) continue;
+                        for (EnerColor ec : colors) {
+                            if (ec == null || ec.isLocked()) continue;
+                            boolean isColorless = (ec.getColor() == CardColor.COLORLESS);
+                            if (pass == 0 && isColorless) continue;
+                            enerPicker.pick(ec);
+                            if (grp.getSelectedEnerColor() != null) break;
+                        }
+                    }
+                }
+
+                if (isClickableButton(w.getConfirmButton())) {
+                    log((isGrow ? "Grow" : "EnerPay") + " -> paid Ener & confirm");
+                    w.getConfirmButton().fire();
+                    return true;
+                }
+
+                // Backtracking fallback for tricky multi-color Ener combinations (e.g. Servant/Multi-ener)
+                clearEnerSelections(enerPicker, ordered);
+                int[] budget = new int[]{200};
+                if (solveEnerBacktrack(w, enerPicker, ordered, 0, budget)) {
+                    log((isGrow ? "Grow" : "EnerPay") + " -> paid Ener (backtrack) & confirm");
+                    w.getConfirmButton().fire();
+                    return true;
+                }
+                clearEnerSelections(enerPicker, ordered);
             }
         }
 
         // 3. Cannot pay -> skip Grow if possible
         if (isGrow && w instanceof OverlayWindowGrow) {
             Button skip = ((OverlayWindowGrow) w).getSkipButton();
-            if (skip != null && !skip.isDisabled()) {
+            if (isClickableButton(skip)) {
                 log("Grow -> skip (insufficient Ener)");
                 skip.fire();
                 return true;
             }
         }
         return fireFirstEnabledButton(w);
+    }
+
+    private static void clearEnerSelections(EnerColorPicker enerPicker, List<FieldZoneEnerGroup> groups) {
+        if (enerPicker == null || groups == null) return;
+        for (FieldZoneEnerGroup grp : groups) {
+            EnerColor sel = grp.getSelectedEnerColor();
+            if (sel != null) {
+                enerPicker.pick(sel);
+            }
+        }
+    }
+
+    private static boolean solveEnerBacktrack(OverlayWindowEnerCost w, EnerColorPicker enerPicker,
+                                              List<FieldZoneEnerGroup> groups, int idx, int[] budget) {
+        if (isClickableButton(w.getConfirmButton())) return true;
+        if (idx >= groups.size() || budget[0] <= 0) return false;
+        budget[0]--;
+
+        FieldZoneEnerGroup grp = groups.get(idx);
+        List<EnerColor> colors = grp.getEnerColorsList();
+        if (colors != null) {
+            for (EnerColor ec : colors) {
+                if (ec == null || ec.isLocked()) continue;
+                enerPicker.pick(ec);
+                if (grp.getSelectedEnerColor() != null) {
+                    if (solveEnerBacktrack(w, enerPicker, groups, idx + 1, budget)) return true;
+                    // Backtrack: unpick this group
+                    EnerColor cur = grp.getSelectedEnerColor();
+                    if (cur != null) enerPicker.pick(cur);
+                }
+            }
+        }
+        // Also try skipping this ener group (e.g. if a later group has the exact needed color)
+        return solveEnerBacktrack(w, enerPicker, groups, idx + 1, budget);
     }
 
     @SuppressWarnings("unchecked")
@@ -423,6 +694,7 @@ public final class AiOverlayResolver {
         ConditionHandler<CardIndex> condition = getField(w, "condition", ConditionHandler.class);
         Integer minObj = getField(w, "minPicks", Integer.class);
         Integer maxObj = getField(w, "maxPicks", Integer.class);
+        ChoiceLogic choiceLogic = getField(w, "choiceLogic", ChoiceLogic.class);
         int minPicks = minObj != null ? minObj : 0;
         int maxPicks = maxObj != null ? maxObj : 1;
 
@@ -430,19 +702,18 @@ public final class AiOverlayResolver {
             return fireConfirmIfEnabled(w, "CardList(empty)");
         }
 
-        List<AiCardOption> validOpts = new ArrayList<>();
-        List<Card3D> validCards = new ArrayList<>();
-        for (Card3D c3d : listCards) {
-            if (c3d == null) continue;
-            if (!passesCardFilter(c3d, validator, condition)) continue;
-            int idx = validCards.size();
-            validCards.add(c3d);
-            validOpts.add(AiStateSerializer.toCardOption(idx, c3d, c3d.getCardIndex()));
+        List<Card3D> validCards = collectValidCandidates(listCards, validator, condition, minPicks);
+        List<AiCardOption> validOpts = new ArrayList<>(validCards.size());
+        for (int i = 0; i < validCards.size(); i++) {
+            Card3D c3d = validCards.get(i);
+            validOpts.add(AiStateSerializer.toCardOption(i, c3d, c3d.getCardIndex()));
         }
 
         PromptKind kind = inferPromptKind(title, desc, PromptKind.SEARCH_DECK);
         AiPromptContext ctx = new AiPromptContext(kind, title, desc, inferTargetHint(title, desc), minPicks == 0);
-        List<Integer> chosen = provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks);
+        List<Integer> chosen = adjustForChoiceLogic(
+                provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
+                validCards.size(), minPicks, maxPicks, choiceLogic);
 
         // Toggle chosen CardEntry nodes inside content HBox (or via picker)
         HBox contentBox = getField(w, "content", HBox.class);
@@ -455,28 +726,73 @@ public final class AiOverlayResolver {
 
         if (contentBox != null && !chosenCards.isEmpty()) {
             for (Node n : contentBox.getChildren()) {
-                Card3D entryCard = getField(n, "card3D", Card3D.class);
-                if (entryCard == null) entryCard = getField(n, "card", Card3D.class);
-                if (entryCard != null && chosenCards.contains(entryCard)) {
+                if (!w.isVisible() || w.isLocked()) return true;
+                Card3D entryCard = getCardEntryCard(n);
+                if (entryCard != null && chosenCards.contains(entryCard) && !w.getPickedList().contains(entryCard)) {
                     fireClick(n);
                 }
             }
         } else if (w.getPicker() != null) {
             for (Card3D c3d : chosenCards) {
-                w.getPicker().pick(c3d);
+                if (!w.isVisible() || w.isLocked()) return true;
+                if (!w.getPicker().getPickedList().contains(c3d)) {
+                    w.getPicker().pick(c3d);
+                }
             }
         }
 
+        if (!w.isVisible() || w.isLocked()) return true;
         if (fireConfirmIfEnabled(w, "CardList(" + chosenCards.size() + ")")) return true;
 
-        // Fallback: if confirm still disabled, click valid entries until enabled
-        if (contentBox != null) {
-            for (Node n : contentBox.getChildren()) {
-                if (w.getConfirmButton() != null && !w.getConfirmButton().isDisabled()) break;
-                fireClick(n);
+        // Multi-card group condition fallback: find a valid subset of size minPicks (or maxPicks for BOOLEAN)
+        if (condition != null && contentBox != null) {
+            int targetSize = (choiceLogic == ChoiceLogic.BOOLEAN && maxPicks > 0) ? maxPicks : Math.max(1, minPicks);
+            List<Card3D> subset = findValidCardSubset(validCards, condition, targetSize);
+            if (subset != null && !subset.isEmpty()) {
+                clearCardListSelections(w, contentBox);
+                for (Node n : contentBox.getChildren()) {
+                    if (!w.isVisible() || w.isLocked()) return true;
+                    Card3D ec = getCardEntryCard(n);
+                    if (ec != null && subset.contains(ec) && !w.getPickedList().contains(ec)) {
+                        fireClick(n);
+                    }
+                }
+                if (!w.isVisible() || w.isLocked()) return true;
+                if (fireConfirmIfEnabled(w, "CardList(subset)")) return true;
             }
         }
-        return fireConfirmIfEnabled(w, "CardList(fallback)");
+
+        // Additional-cost / excess-pick trim fallback (e.g. search with extra Ener cost per card)
+        if (contentBox != null && w.getPickedCount() > minPicks) {
+            List<Card3D> currentlyPicked = new ArrayList<>(w.getPickedList());
+            for (int i = currentlyPicked.size() - 1; i >= minPicks; i--) {
+                if (!w.isVisible() || w.isLocked()) return true;
+                if (isClickableButton(w.getConfirmButton())) break;
+                clickCardEntryForCard(contentBox, currentlyPicked.get(i));
+            }
+            if (!w.isVisible() || w.isLocked()) return true;
+            if (fireConfirmIfEnabled(w, "CardList(trim)")) return true;
+        }
+
+        // Under-pick fallback: click ONLY unpicked valid entries until confirm enables
+        if (contentBox != null) {
+            for (Node n : contentBox.getChildren()) {
+                if (!w.isVisible() || w.isLocked()) return true;
+                if (isClickableButton(w.getConfirmButton())) break;
+                Card3D ec = getCardEntryCard(n);
+                if (ec != null && validCards.contains(ec) && !w.getPickedList().contains(ec)) {
+                    fireClick(n);
+                }
+            }
+            if (!w.isVisible() || w.isLocked()) return true;
+            if (fireConfirmIfEnabled(w, "CardList(fallback)")) return true;
+        }
+
+        // Last resort when optional (minPicks == 0): clear all picks and Skip/Confirm
+        if (minPicks == 0 && contentBox != null && w.getPickedCount() > 0) {
+            clearCardListSelections(w, contentBox);
+        }
+        return fireConfirmIfEnabled(w, "CardList(skipFallback)");
     }
 
     private boolean handleCardWindow(OverlayWindowCard w, Picker<?> activePicker, AiBoardSnapshot state, String title, String desc) {
@@ -494,41 +810,202 @@ public final class AiOverlayResolver {
         int maxPicks = getPickerInt(picker, "maxPicks", 1);
         PickValidator<Card3D> validator = picker.getValidator();
         ConditionHandler<CardIndex> condition = picker.getCondition();
+        ChoiceLogic choiceLogic = (w != null) ? getField(w, "choiceLogic", ChoiceLogic.class) : null;
 
         List<Card3D> allCards = collectAllFieldAndHandCards();
-        List<Card3D> validCards = new ArrayList<>();
-        List<AiCardOption> validOpts = new ArrayList<>();
-        for (Card3D c3d : allCards) {
-            if (c3d == null) continue;
-            if (!passesCardFilter(c3d, validator, condition)) continue;
-            int idx = validCards.size();
-            validCards.add(c3d);
-            validOpts.add(AiStateSerializer.toCardOption(idx, c3d, c3d.getCardIndex()));
+        List<Card3D> validCards = collectValidCandidates(allCards, validator, condition, minPicks);
+        List<AiCardOption> validOpts = new ArrayList<>(validCards.size());
+        for (int i = 0; i < validCards.size(); i++) {
+            Card3D c3d = validCards.get(i);
+            validOpts.add(AiStateSerializer.toCardOption(i, c3d, c3d.getCardIndex()));
         }
 
         PromptKind kind = inferPromptKind(title, desc, PromptKind.TARGET_CARD);
         AiPromptContext ctx = new AiPromptContext(kind, title, desc, inferTargetHint(title, desc), minPicks == 0);
-        List<Integer> chosen = provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks);
+        List<Integer> chosen = adjustForChoiceLogic(
+                provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
+                validCards.size(), minPicks, maxPicks, choiceLogic);
 
         log("CardPicker (" + kind + ", valid=" + validCards.size() + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + chosen.size());
         for (int idx : chosen) {
             if (w != null && (!w.isVisible() || w.isLocked())) break;
+            if (isPickerLocked(picker)) break;
             if (idx >= 0 && idx < validCards.size()) {
-                picker.pick(validCards.get(idx));
+                Card3D c3d = validCards.get(idx);
+                if (!picker.getPickedList().contains(c3d)) {
+                    picker.pick(c3d);
+                }
             }
         }
 
         // Note: some pickers auto-confirm on pick; only fire confirm if window is still visible & enabled
         if (w != null && w.isVisible() && !w.isLocked()) {
             if (fireConfirmIfEnabled(w, "CardPicker")) return true;
-            // Fallback: pick additional valid cards until confirm enables
-            for (Card3D c3d : validCards) {
-                if (!w.isVisible() || (w.getConfirmButton() != null && !w.getConfirmButton().isDisabled())) break;
-                picker.pick(c3d);
+
+            // Multi-card group condition fallback (e.g. "choose 2 cards with different colors / total level <= N")
+            if (condition != null) {
+                int targetSize = (choiceLogic == ChoiceLogic.BOOLEAN && maxPicks > 0) ? maxPicks : Math.max(1, minPicks);
+                List<Card3D> subset = findValidCardSubset(validCards, condition, targetSize);
+                if (subset != null && !subset.isEmpty()) {
+                    clearCardPickerSelections(picker);
+                    for (Card3D c3d : subset) {
+                        if (!w.isVisible() || w.isLocked() || isPickerLocked(picker)) break;
+                        if (!picker.getPickedList().contains(c3d)) picker.pick(c3d);
+                    }
+                    if (!w.isVisible() || w.isLocked()) return true;
+                    if (fireConfirmIfEnabled(w, "CardPicker(subset)")) return true;
+                }
             }
-            return fireConfirmIfEnabled(w, "CardPicker(fallback)");
+
+            // Under-pick fallback: pick ONLY unpicked valid cards until confirm enables
+            for (Card3D c3d : validCards) {
+                if (!w.isVisible() || w.isLocked() || isClickableButton(w.getConfirmButton())) break;
+                if (!picker.getPickedList().contains(c3d)) {
+                    picker.pick(c3d);
+                }
+            }
+            if (!w.isVisible() || w.isLocked()) return true;
+            if (fireConfirmIfEnabled(w, "CardPicker(fallback)")) return true;
+
+            // Last resort when optional (minPicks == 0): clear all picks and Skip/Confirm
+            if (minPicks == 0 && picker.getPickedCount() > 0) {
+                clearCardPickerSelections(picker);
+                return fireConfirmIfEnabled(w, "CardPicker(skipFallback)");
+            }
+            return false;
         }
         return true;
+    }
+
+    private static List<Card3D> collectValidCandidates(List<Card3D> source, PickValidator<Card3D> validator,
+                                                       ConditionHandler<CardIndex> condition, int minPicks) {
+        List<Card3D> byValidator = new ArrayList<>();
+        for (Card3D c3d : source) {
+            if (c3d == null) continue;
+            if (passesValidatorOnly(c3d, validator)) {
+                byValidator.add(c3d);
+            }
+        }
+        if (condition == null) return byValidator;
+
+        // First try applying condition per single card; if that leaves enough cards, use it.
+        // If condition is a multi-card group check (e.g. list.size() == 2 && different colors),
+        // single-card check rejects everyone -> keep validator-passing candidates for subset selection!
+        List<Card3D> byBoth = new ArrayList<>();
+        for (Card3D c3d : byValidator) {
+            if (passesConditionSingle(c3d, condition)) {
+                byBoth.add(c3d);
+            }
+        }
+        int needed = Math.max(1, minPicks);
+        return (byBoth.size() >= needed) ? byBoth : byValidator;
+    }
+
+    private static List<Integer> adjustForChoiceLogic(List<Integer> chosen, int validCount,
+                                                      int minPicks, int maxPicks, ChoiceLogic logic) {
+        if (logic != ChoiceLogic.BOOLEAN || minPicks > 0 || maxPicks <= 1) {
+            return chosen;
+        }
+        if (chosen.isEmpty() || chosen.size() == maxPicks) {
+            return chosen;
+        }
+        // ChoiceLogic.BOOLEAN with minPicks==0 allows ONLY 0 or maxPicks (half-picking disables Confirm!)
+        if (validCount < maxPicks) {
+            return Collections.emptyList();
+        }
+        List<Integer> padded = new ArrayList<>(chosen);
+        for (int i = 0; i < validCount && padded.size() < maxPicks; i++) {
+            if (!padded.contains(i)) padded.add(i);
+        }
+        return padded;
+    }
+
+    private static List<Card3D> findValidCardSubset(List<Card3D> candidates, ConditionHandler<CardIndex> condition, int size) {
+        if (candidates == null || condition == null || size <= 0 || candidates.size() < size) return null;
+        int limit = Math.min(candidates.size(), 16); // Bounded search -> always < 1ms
+        List<Card3D> current = new ArrayList<>(size);
+        List<CardIndex> currentIdx = new ArrayList<>(size);
+        int[] checks = new int[]{300};
+        if (searchSubset(candidates, limit, size, 0, condition, current, currentIdx, checks)) {
+            return current;
+        }
+        return null;
+    }
+
+    private static boolean searchSubset(List<Card3D> candidates, int limit, int targetSize, int start,
+                                        ConditionHandler<CardIndex> condition,
+                                        List<Card3D> cur, List<CardIndex> curIdx, int[] checks) {
+        if (cur.size() == targetSize) {
+            checks[0]--;
+            try {
+                return condition.isValid(curIdx);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        if (checks[0] <= 0) return false;
+        for (int i = start; i < limit && (limit - i) >= (targetSize - cur.size()); i++) {
+            Card3D c3d = candidates.get(i);
+            CardIndex ci = c3d.getCardIndex();
+            if (ci == null) continue;
+            cur.add(c3d);
+            curIdx.add(ci);
+            if (searchSubset(candidates, limit, targetSize, i + 1, condition, cur, curIdx, checks)) {
+                return true;
+            }
+            cur.remove(cur.size() - 1);
+            curIdx.remove(curIdx.size() - 1);
+            if (checks[0] <= 0) return false;
+        }
+        return false;
+    }
+
+    private static Card3D getCardEntryCard(Node n) {
+        Card3D entryCard = getField(n, "card3D", Card3D.class);
+        if (entryCard == null) entryCard = getField(n, "card", Card3D.class);
+        return entryCard;
+    }
+
+    private static void clickCardEntryForCard(HBox contentBox, Card3D card) {
+        if (contentBox == null || card == null) return;
+        for (Node n : contentBox.getChildren()) {
+            if (getCardEntryCard(n) == card) {
+                fireClick(n);
+                return;
+            }
+        }
+    }
+
+    private static void clearCardListSelections(OverlayWindowCardList w, HBox contentBox) {
+        if (w == null || contentBox == null) return;
+        for (Card3D c : new ArrayList<>(w.getPickedList())) {
+            clickCardEntryForCard(contentBox, c);
+        }
+    }
+
+    private static void clearCardPickerSelections(CardPicker picker) {
+        if (picker == null) return;
+        for (Card3D c : new ArrayList<>(picker.getPickedList())) {
+            picker.pick(c);
+        }
+    }
+
+    private static boolean passesValidatorOnly(Card3D c3d, PickValidator<Card3D> validator) {
+        try {
+            return validator == null || validator.isPickValid(c3d);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean passesConditionSingle(Card3D c3d, ConditionHandler<CardIndex> condition) {
+        try {
+            if (condition == null) return true;
+            CardIndex ci = c3d.getCardIndex();
+            return ci != null && condition.isValid(Collections.singletonList(ci));
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private boolean handleZonePicker(ZonePicker picker, OverlayWindow w, AiBoardSnapshot state) {
@@ -614,15 +1091,16 @@ public final class AiOverlayResolver {
         if (pf.getHand() != null) out.addAll(pf.getHand().getZoneCardList());
         for (SIGNIZonePosition pos : SIGNIZonePosition.values()) {
             ZoneSIGNI zs = pf.getSIGNIZone(pos);
-            if (zs != null && zs.getTopCard() != null) out.add(zs.getTopCard());
+            if (zs != null) out.addAll(zs.getZoneCardList());
         }
-        if (pf.getLRIGZone() != null && pf.getLRIGZone().getTopCard() != null) out.add(pf.getLRIGZone().getTopCard());
-        if (pf.getLRIGAssistZoneLeft() != null && pf.getLRIGAssistZoneLeft().getTopCard() != null) out.add(pf.getLRIGAssistZoneLeft().getTopCard());
-        if (pf.getLRIGAssistZoneRight() != null && pf.getLRIGAssistZoneRight().getTopCard() != null) out.add(pf.getLRIGAssistZoneRight().getTopCard());
+        if (pf.getLRIGZone() != null) out.addAll(pf.getLRIGZone().getZoneCardList());
+        if (pf.getLRIGAssistZoneLeft() != null) out.addAll(pf.getLRIGAssistZoneLeft().getZoneCardList());
+        if (pf.getLRIGAssistZoneRight() != null) out.addAll(pf.getLRIGAssistZoneRight().getZoneCardList());
         if (pf.getEnerZone() != null) out.addAll(pf.getEnerZone().getZoneCardList());
         if (pf.getLookZone() != null) out.addAll(pf.getLookZone().getZoneCardList());
         if (pf.getRevealZone() != null) out.addAll(pf.getRevealZone().getZoneCardList());
         if (pf.getTrashZone(DeckType.MAIN) != null) out.addAll(pf.getTrashZone(DeckType.MAIN).getZoneCardList());
+        if (pf.getTrashZone(DeckType.LRIG) != null) out.addAll(pf.getTrashZone(DeckType.LRIG).getZoneCardList());
         if (pf.getLifeClothZone() != null) out.addAll(pf.getLifeClothZone().getZoneCardList());
     }
 
@@ -687,6 +1165,42 @@ public final class AiOverlayResolver {
         return CardColor.COLORLESS;
     }
 
+    private static String extractNodeText(Node node) {
+        if (node == null) return "";
+        StringBuilder sb = new StringBuilder();
+        collectNodeText(node, sb);
+        return sb.toString().trim();
+    }
+
+    private static void collectNodeText(Node node, StringBuilder sb) {
+        if (node == null) return;
+        if (node instanceof javafx.scene.text.Text) {
+            String t = ((javafx.scene.text.Text) node).getText();
+            if (t != null && !t.isEmpty()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(t.trim());
+            }
+            return;
+        }
+        if (node instanceof javafx.scene.control.Labeled) {
+            String t = ((javafx.scene.control.Labeled) node).getText();
+            if (t != null && !t.isEmpty()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(t.trim());
+            }
+            return;
+        }
+        if (node instanceof javafx.scene.control.ScrollPane) {
+            collectNodeText(((javafx.scene.control.ScrollPane) node).getContent(), sb);
+            return;
+        }
+        if (node instanceof javafx.scene.Parent) {
+            for (Node child : ((javafx.scene.Parent) node).getChildrenUnmodifiable()) {
+                collectNodeText(child, sb);
+            }
+        }
+    }
+
     private static void collectCheckBoxes(Node node, List<CheckBox> outBoxes, List<String> outLabels) {
         if (node == null) return;
         if (node instanceof CheckBox) {
@@ -695,6 +1209,10 @@ public final class AiOverlayResolver {
                 outBoxes.add(cb);
                 outLabels.add(cb.getText() != null ? cb.getText() : ("Mode " + outBoxes.size()));
             }
+            return;
+        }
+        if (node instanceof javafx.scene.control.ScrollPane) {
+            collectCheckBoxes(((javafx.scene.control.ScrollPane) node).getContent(), outBoxes, outLabels);
             return;
         }
         if (node instanceof javafx.scene.Parent) {
@@ -710,6 +1228,34 @@ public final class AiOverlayResolver {
                 MouseButton.PRIMARY, 1, false, false, false, false,
                 true, false, false, true, false, true, null);
         n.fireEvent(evt);
+    }
+
+    private static boolean isClickableButton(Button b) {
+        return b != null && b.isVisible() && !b.isDisabled();
+    }
+
+    private static boolean hasAnyClickableButton(OverlayWindow w) {
+        if (w == null) return false;
+        for (int i = 0; i < w.getTotalButtons(); i++) {
+            try {
+                if (isClickableButton(w.getButton(i))) return true;
+            } catch (Exception ignored) {}
+        }
+        return isClickableButton(w.getConfirmButton());
+    }
+
+    private static boolean isWindowLockedForInput(OverlayWindow w) {
+        if (w == null) return true;
+        if (w instanceof OverlayWindowEffectReorder) {
+            Boolean subLocked = getField(w, "isLocked", Boolean.class);
+            if (Boolean.TRUE.equals(subLocked)) return true;
+        }
+        if (!w.isLocked()) return false;
+        // OverlayWindowChoice.lockOptions() sets isLocked=true while keeping buttonNo (or confirmButton) enabled
+        if (w instanceof OverlayWindowChoice && hasAnyClickableButton(w)) {
+            return false;
+        }
+        return true;
     }
 
     private static boolean fireConfirmIfEnabled(OverlayWindow w, String tag) {

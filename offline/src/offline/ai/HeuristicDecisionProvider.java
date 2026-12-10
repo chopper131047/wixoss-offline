@@ -57,6 +57,11 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
         if (ctx.kind == PromptKind.ENER_CHARGE) {
             effMax = Math.min(effMax, 1);
         }
+        // Always Guard during Guard step (even if CardPicker has minPicks == 0)
+        if (((state != null && state.guardStep) || ctx.kind == PromptKind.GUARD_YES_NO)
+                && AiBoardEvaluator.shouldGuard(state, difficulty)) {
+            effMin = Math.max(effMin, Math.min(1, effMax));
+        }
 
         List<ScoredIndex> scored = new ArrayList<>(candidates.size());
         for (AiCardOption c : candidates) {
@@ -125,9 +130,26 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
         if (ctx.kind == PromptKind.GUARD_YES_NO || (state != null && state.guardStep)) {
             return AiBoardEvaluator.shouldGuard(state, difficulty);
         }
-        // Warn confirmation about skipping Grow -> say NO (don't skip) if title/desc mentions warn
-        if (ctx.title.toLowerCase().contains("warn") || ctx.description.toLowerCase().contains("skip")) {
+        String titleLow = ctx.title != null ? ctx.title.toLowerCase() : "";
+        String descLow = ctx.description != null ? ctx.description.toLowerCase() : "";
+        // Warn confirmation about skipping Grow or wasted effect -> say NO
+        if (titleLow.contains("warn") || descLow.contains("skip") || descLow.contains("will be wasted")) {
             return false;
+        }
+        // Skip optional combat-only keyword buffs (e.g. Lancer on WX26-P1-099) on Turn 1 going first (no attack phase!)
+        // or when opponent has no SIGNI matching the Lancer power cap
+        if (state != null && !descLow.isEmpty()) {
+            boolean combatOnlyBuff = (descLow.contains("lancer") || descLow.contains("assassin") || descLow.contains("double crush"))
+                    && !descLow.contains("draw") && !descLow.contains("ener charge")
+                    && !descLow.contains("to your hand") && !descLow.contains("banish");
+            if (combatOnlyBuff) {
+                if (state.turnCount <= 1 && state.ownTurn) {
+                    return false;
+                }
+                if (descLow.contains("lancer") && state.countOppSigni() == 0) {
+                    return false;
+                }
+            }
         }
         // Default: activate beneficial optional effects
         return true;
@@ -138,10 +160,23 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                                            List<String> enabledModes, int minPicks, int maxPicks) {
         List<Integer> picks = new ArrayList<>();
         if (enabledModes == null || enabledModes.isEmpty()) return picks;
-        int target = Math.max(1, Math.min(maxPicks, enabledModes.size()));
-        if (minPicks > target) target = Math.min(minPicks, enabledModes.size());
-        for (int i = 0; i < target; i++) {
-            picks.add(i);
+
+        int effMin = Math.max(0, Math.min(minPicks, enabledModes.size()));
+        int effMax = Math.max(effMin, Math.min(maxPicks, enabledModes.size()));
+        if (effMax == 0) return picks;
+
+        List<ScoredIndex> scored = new ArrayList<>(enabledModes.size());
+        for (int i = 0; i < enabledModes.size(); i++) {
+            double s = AiBoardEvaluator.scoreModeChoice(state, enabledModes.get(i)) + noise(10.0);
+            scored.add(new ScoredIndex(i, s));
+        }
+        scored.sort(Comparator.comparingDouble((ScoredIndex si) -> si.score).reversed());
+
+        for (ScoredIndex si : scored) {
+            if (picks.size() >= effMax) break;
+            if (picks.size() < effMin || si.score > 5.0) {
+                picks.add(si.index);
+            }
         }
         return picks;
     }

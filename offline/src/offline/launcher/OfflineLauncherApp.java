@@ -46,6 +46,7 @@ public final class OfflineLauncherApp extends Application {
     private static final Path DECKS_DIR = Path.of("decks");
 
     private static final String MODE_VS_AI = "VS AI (Single Window)";
+    private static final String MODE_AI_VS_AI = "AI vs AI (Watch Bots)";
     private static final String MODE_SOLO_2P = "2-Side Solo (Dual Windows)";
 
     private ComboBox<String> modeCombo;
@@ -98,7 +99,7 @@ public final class OfflineLauncherApp extends Application {
         modeBar.setPadding(new Insets(10));
         modeBar.setStyle("-fx-background-color: #262b36; -fx-background-radius: 8;");
 
-        modeCombo = new ComboBox<>(FXCollections.observableArrayList(MODE_VS_AI, MODE_SOLO_2P));
+        modeCombo = new ComboBox<>(FXCollections.observableArrayList(MODE_VS_AI, MODE_AI_VS_AI, MODE_SOLO_2P));
         modeCombo.setValue(MODE_VS_AI);
         aiDifficultyCombo = new ComboBox<>(FXCollections.observableArrayList("EASY", "NORMAL", "HARD"));
         aiDifficultyCombo.setValue("NORMAL");
@@ -320,7 +321,8 @@ public final class OfflineLauncherApp extends Application {
 
         try {
             Files.createDirectories(Path.of("offline", "logs"));
-            int portOffset = (matchCounter++) % 10;
+            // Start portOffset at 1 (never 0, because Open!batoru treats portOffset==0 as replay in Game.isActiveGame())
+            int portOffset = 1 + ((matchCounter++) % 10);
             int gameId = 90000 + matchCounter;
             long seed = System.currentTimeMillis();
 
@@ -336,7 +338,10 @@ public final class OfflineLauncherApp extends Application {
             activeServer.startSession(d1, d2, starting, portOffset, seed);
 
             boolean vsAi = isVsAiMode();
-            boolean hideAi = vsAi && hideAiWindowCheck.isSelected();
+            boolean aiVsAi = isAiVsAiMode();
+            boolean p1Ai = aiVsAi;
+            boolean p2Ai = vsAi || aiVsAi;
+            boolean hideAi = p2Ai && hideAiWindowCheck.isSelected();
             String aiDiff = aiDifficultyCombo.getValue() != null ? aiDifficultyCombo.getValue() : "NORMAL";
 
             Rectangle2D bounds = Screen.getPrimary().getVisualBounds();
@@ -346,7 +351,7 @@ public final class OfflineLauncherApp extends Application {
 
             Double p1X, p1Y, p1W, p1H;
             if (hideAi) {
-                // Single-window VS AI: open Player 1 centered at 85% of screen
+                // Single-window VS AI / AI vs AI: open Player 1 centered at 85% of screen
                 p1W = Math.floor(bounds.getWidth() * 0.85);
                 p1H = Math.floor(bounds.getHeight() * 0.88);
                 p1X = Math.floor(bounds.getMinX() + (bounds.getWidth() - p1W) / 2.0);
@@ -363,7 +368,7 @@ public final class OfflineLauncherApp extends Application {
                     portOffset, gameId, format, starting, roomFlags,
                     "offline/logs/lastgame_p1.log",
                     p1X, p1Y, p1W, p1H,
-                    false, null, false
+                    p1Ai, aiDiff, false
             );
 
             p2Process = spawnClient(
@@ -374,11 +379,12 @@ public final class OfflineLauncherApp extends Application {
                     arrange && !hideAi ? bounds.getMinY() : null,
                     arrange && !hideAi ? halfW : null,
                     arrange && !hideAi ? fullH : null,
-                    vsAi, aiDiff, hideAi
+                    p2Ai, aiDiff, hideAi
             );
 
             stopButton.setDisable(false);
-            String modeTag = vsAi ? ("VS AI [" + aiDiff + "]") : "2-Side Solo";
+            String modeTag = aiVsAi ? ("AI vs AI [" + aiDiff + "]")
+                    : (vsAi ? ("VS AI [" + aiDiff + "]") : "2-Side Solo");
             statusLabel.setText("Match #" + gameId + " (" + modeTag + ") running on 127.0.0.1:"
                     + (OfflineConfig.PORT_GAME_BASE + portOffset)
                     + " (" + d1.getFileName() + " vs " + d2.getFileName() + ")");
@@ -415,15 +421,27 @@ public final class OfflineLauncherApp extends Application {
         return MODE_VS_AI.equals(modeCombo.getValue());
     }
 
+    private boolean isAiVsAiMode() {
+        return MODE_AI_VS_AI.equals(modeCombo.getValue());
+    }
+
     private void updateModeUi() {
         boolean vsAi = isVsAiMode();
-        aiDifficultyCombo.setDisable(!vsAi);
-        hideAiWindowCheck.setDisable(!vsAi);
-        sideBySideCheck.setDisable(vsAi && hideAiWindowCheck.isSelected());
+        boolean aiVsAi = isAiVsAiMode();
+        boolean usesAi = vsAi || aiVsAi;
+        aiDifficultyCombo.setDisable(!usesAi);
+        hideAiWindowCheck.setDisable(!usesAi);
+        sideBySideCheck.setDisable(usesAi && hideAiWindowCheck.isSelected());
 
-        if (vsAi) {
+        if (aiVsAi) {
+            p1RoleLabel.setText("AI 1 (HOST - ซ้าย):");
+            p2RoleLabel.setText("AI 2 (GUEST - ขวา):");
+            hideAiWindowCheck.setText("Single Window (Hide AI 2)");
+            startButton.setText("Start AI vs AI Match");
+        } else if (vsAi) {
             p1RoleLabel.setText("Player (You - HOST):");
             p2RoleLabel.setText("AI Opponent (GUEST):");
+            hideAiWindowCheck.setText("Hide AI Window");
             if ("Player 2".equals(p2NameField.getText().trim())) {
                 p2NameField.setText("AI (" + aiDifficultyCombo.getValue() + ")");
             }
@@ -431,6 +449,7 @@ public final class OfflineLauncherApp extends Application {
         } else {
             p1RoleLabel.setText("Player 1 (HOST - ซ้าย):");
             p2RoleLabel.setText("Player 2 (GUEST - ขวา):");
+            hideAiWindowCheck.setText("Hide AI Window");
             if (p2NameField.getText().trim().startsWith("AI")) {
                 p2NameField.setText("Player 2");
             }

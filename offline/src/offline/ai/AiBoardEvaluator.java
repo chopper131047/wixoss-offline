@@ -8,11 +8,17 @@ import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
 import open.batoru.core.gameplay.pickers.TargetFilter.TargetHint;
 import open.batoru.data.CardConst.CardColor;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 /**
  * Pure Tactical Heuristic scoring functions for WIXOSS gameplay.
  * Easily unit-testable without a live JavaFX stage.
  */
 public final class AiBoardEvaluator {
+
+    private static final Pattern POWER_OR_LESS = Pattern.compile("power\\s+(\\d+)\\s+or\\s+less");
+    private static final Pattern POWER_OR_MORE = Pattern.compile("power\\s+(\\d+)\\s+or\\s+more");
 
     /**
      * Higher score = MORE desirable to RETURN during Mulligan (i.e. Mulligan away).
@@ -184,27 +190,80 @@ public final class AiBoardEvaluator {
 
     /**
      * Whether AI should Guard against an opponent's LRIG attack.
+     * Always Guards whenever a Guard card is available.
      */
     public static boolean shouldGuard(AiBoardSnapshot state, AiDifficulty diff) {
-        if (state == null) return true;
-        if (state.ownLifeCloth <= 1) return true; // Lethal protection!
-        if (diff == AiDifficulty.EASY) {
-            return state.ownLifeCloth <= 3;
+        return true;
+    }
+
+    /**
+     * Estimates Life Cloth damage a single opposing SIGNI lane can deal on attack:
+     * counts open lanes, Assassin, Lancer / S-Lancer (when able to banish our blocker),
+     * and on-attack removal/crush abilities. Blocked vanilla SIGNI deal 0 Life Cloth damage.
+     */
+    public static int estimateLaneIncomingDamage(AiBoardSnapshot state, LaneSnapshot oppLane) {
+        if (state == null || oppLane == null || !oppLane.occupied || oppLane.downed || oppLane.cantAttack) {
+            return 0;
         }
-        // Normal / Hard: Guard whenever Life Cloth <= 5 (in WIXOSS, preserving Life Cloth is almost always right)
-        return state.ownLifeCloth <= 5;
+        SIGNIZonePosition ownPos = SIGNIZonePosition.getOppositeSIGNIPosition(oppLane.pos);
+        LaneSnapshot blocker = state.getOwnLane(ownPos);
+        boolean blocked = (blocker != null && blocker.occupied);
+
+        if (!blocked) {
+            return Math.max(1, oppLane.crushDamage);
+        }
+        if (oppLane.hasAssassin) {
+            return Math.max(1, oppLane.crushDamage);
+        }
+        if ((oppLane.hasSLancer || oppLane.hasLancer) && oppLane.power >= blocker.power) {
+            return 1;
+        }
+        if (oppLane.hasOnAttackRemoval) {
+            return Math.max(1, oppLane.crushDamage);
+        }
+        return 0;
+    }
+
+    /**
+     * Counts how many upright opposing SIGNI can actually deal Life Cloth damage this attack phase.
+     */
+    public static int countDamagingOppSigni(AiBoardSnapshot state) {
+        if (state == null) return 0;
+        int count = 0;
+        for (LaneSnapshot opp : state.oppLanes) {
+            if (estimateLaneIncomingDamage(state, opp) > 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Estimates total incoming Life Cloth damage from opponent's upright SIGNI this attack phase.
+     */
+    public static int estimateIncomingSigniDamage(AiBoardSnapshot state) {
+        if (state == null) return 0;
+        int total = 0;
+        for (LaneSnapshot opp : state.oppLanes) {
+            total += estimateLaneIncomingDamage(state, opp);
+        }
+        return total;
     }
 
     /**
      * Whether AI should use a defensive Attack-timing Assist LRIG or ARTS during opponent's Attack Phase.
+     * Evaluates actual Life Cloth damage threats (open lane, Lancer, S-Lancer, Assassin, on-attack removal)
+     * instead of blindly counting upright opposing SIGNI.
      */
     public static boolean shouldUseDefensiveCutIn(AiBoardSnapshot state, AiDifficulty diff) {
         if (!diff.useDefensiveCutIn) return false;
         if (state == null) return false;
-        int attackers = state.countOppUprightSigni();
+        int incomingDamage = estimateIncomingSigniDamage(state);
+        if (incomingDamage <= 0) return false;
+        if (incomingDamage >= state.ownLifeCloth) return true;
         if (state.ownLifeCloth <= 2) return true;
-        if (attackers >= 2 && state.ownLifeCloth <= 4) return true;
-        return diff == AiDifficulty.HARD && attackers >= 3 && state.ownLifeCloth <= 5;
+        if (incomingDamage >= 2 && state.ownLifeCloth <= 4) return true;
+        return diff == AiDifficulty.HARD && (incomingDamage >= 3 || (incomingDamage >= 2 && state.ownLifeCloth <= 5));
     }
 
     /**
@@ -228,6 +287,215 @@ public final class AiBoardEvaluator {
     public static boolean isLethalWindow(AiBoardSnapshot state) {
         if (state == null) return false;
         return state.oppLifeCloth <= 2 && (state.countOwnSigni() >= 2 || state.ownLrigLevel >= 2);
+    }
+
+    /**
+     * Returns true if the ability's raw Open!batoru markup starts with a Recollect gate (&E),
+     * meaning the ENTIRE ability produces zero effect unless Recollect is fulfilled
+     * (e.g. WX26-P2-007 Gigantic Salvo: "&E4 or more@0 Target your center LRIG...").
+     */
+    public static boolean isRecollectOnlyDescription(String rawDesc) {
+        if (rawDesc == null) return false;
+        String s = rawDesc.trim();
+        // Strip leading ability type/limit markers such as @A, @E, @U, @C, @B, $T1, $T2, @0, colons, spaces
+        boolean changed = true;
+        while (changed && !s.isEmpty()) {
+            changed = false;
+            if (s.startsWith("@A") || s.startsWith("@E") || s.startsWith("@U")
+                    || s.startsWith("@C") || s.startsWith("@B") || s.startsWith("@0")
+                    || s.startsWith("@>")) {
+                s = s.substring(2).trim();
+                changed = true;
+            } else if (s.startsWith("$T") && s.length() >= 3) {
+                s = s.substring(3).trim();
+                changed = true;
+            } else if (s.startsWith("@[")) {
+                int end = s.indexOf("]@");
+                if (end > 0) {
+                    s = s.substring(end + 2).trim();
+                    changed = true;
+                }
+            } else if (s.startsWith(":") || s.startsWith("：")) {
+                s = s.substring(1).trim();
+                changed = true;
+            }
+        }
+        return s.startsWith("&E");
+    }
+
+    /**
+     * Evaluates whether activating an ARTS / Spell / Action ability will actually yield
+     * meaningful value on the current board (prevents burning cards/Ener for zero effect).
+     */
+    public static boolean isAbilityUsefulForBoard(
+            AiBoardSnapshot state,
+            String rawDesc,
+            boolean hasRecollect,
+            boolean recollectFulfilled,
+            boolean isDefenseStep,
+            boolean isAttackPreStep,
+            int ownTrashCount) {
+        // 1. Hard block: Recollect-only abilities (like WX26-P2-007 Gigantic Salvo) do NOTHING when Recollect is not met!
+        if (hasRecollect && !recollectFulfilled && isRecollectOnlyDescription(rawDesc)) {
+            return false;
+        }
+        if (state == null || rawDesc == null || rawDesc.trim().isEmpty()) {
+            return true;
+        }
+
+        // Evaluate only the currently active portion of the description (strip unfulfilled trailing &E Recollect bonus)
+        String activeRaw = rawDesc;
+        if (hasRecollect && !recollectFulfilled) {
+            int recIdx = activeRaw.indexOf("&E");
+            if (recIdx == 0) return false;
+            if (recIdx > 0) {
+                activeRaw = activeRaw.substring(0, recIdx);
+            }
+        }
+        String text = activeRaw.toLowerCase();
+
+        boolean grantsResource = text.contains("draw")
+                || text.contains("ener charge")
+                || text.contains("look at")
+                || text.contains("search your deck")
+                || text.contains("from your deck")
+                || text.contains("onto the field")
+                || text.contains("to your hand")
+                || text.contains("limit upper")
+                || text.contains("grow")
+                || text.contains("life cloth")
+                || text.contains("coin");
+
+        boolean targetsOppLrig = text.contains("opponent's lrig")
+                || text.contains("opposing lrig")
+                || text.contains("lrig or signi");
+        boolean targetsOppSigni = text.contains("opponent's signi")
+                || text.contains("opposing signi");
+        boolean targetsOppZone = text.contains("opponent's signi zone");
+        boolean targetsOwnSigni = text.contains("of your signi")
+                || text.contains("your signi");
+
+        boolean isPureDamageBlock = (text.contains("you would be damaged") || text.contains("disable that attack"))
+                && !grantsResource
+                && !text.contains("banish")
+                && !text.contains("down")
+                && !text.contains("freeze")
+                && !text.contains("lancer")
+                && !text.contains("assassin")
+                && !text.contains("double crush")
+                && !text.contains("power +");
+
+        // 2. Never waste a pure defensive damage-block / disable-attack ARTS during AI's OWN Attack Pre-Step
+        if (isAttackPreStep && isPureDamageBlock) {
+            return false;
+        }
+
+        // 3. During Defense Step, don't waste a SIGNI-only damage-block ARTS if opponent's SIGNI deal 0 damage
+        if (isDefenseStep && !grantsResource && !targetsOppLrig && !targetsOppZone) {
+            if (text.contains("damaged by a signi") && estimateIncomingSigniDamage(state) == 0) {
+                return false;
+            }
+        }
+
+        // 4. Pure opponent-SIGNI targeting (banish/down/ener/minus/disable) with 0 valid opponent SIGNI
+        if (targetsOppSigni && !targetsOppZone && !targetsOppLrig && !grantsResource && !text.contains("you would be damaged")) {
+            if (state.countOppSigni() == 0) {
+                return false;
+            }
+            // Check explicit power bounds ("power 8000 or less", "power 10000 or more")
+            Matcher mLess = POWER_OR_LESS.matcher(text);
+            if (mLess.find()) {
+                double maxPwr = Double.parseDouble(mLess.group(1));
+                boolean anyMatch = false;
+                for (LaneSnapshot l : state.oppLanes) {
+                    if (l.occupied && l.power <= maxPwr) {
+                        anyMatch = true;
+                        break;
+                    }
+                }
+                if (!anyMatch) return false;
+            }
+            Matcher mMore = POWER_OR_MORE.matcher(text);
+            if (mMore.find()) {
+                double minPwr = Double.parseDouble(mMore.group(1));
+                boolean anyMatch = false;
+                for (LaneSnapshot l : state.oppLanes) {
+                    if (l.occupied && l.power >= minPwr) {
+                        anyMatch = true;
+                        break;
+                    }
+                }
+                if (!anyMatch) return false;
+            }
+        }
+
+        // 5. Own-SIGNI-only buff/keyword grant with 0 own SIGNI (or combat-only keyword on Turn 1 going first)
+        if (targetsOwnSigni && !targetsOppSigni && !targetsOppLrig && !targetsOppZone && !grantsResource) {
+            if (state.countOwnSigni() == 0) {
+                return false;
+            }
+            boolean combatOnlyKeyword = (text.contains("lancer") || text.contains("assassin") || text.contains("double crush"))
+                    && !text.contains("banish") && !text.contains("down");
+            if (combatOnlyKeyword && state.turnCount <= 1 && state.ownTurn) {
+                return false;
+            }
+        }
+
+        // 6. Trash-only recovery when Trash is empty
+        if (text.contains("from your trash") && !grantsResource && !targetsOppSigni && !targetsOppLrig && ownTrashCount == 0) {
+            return false;
+        }
+
+        // 7. Deck-only action when own Main Deck is empty
+        if ((text.contains("from your deck") || text.contains("of your deck"))
+                && !targetsOppSigni && !targetsOppLrig && !text.contains("from your trash")
+                && state.ownDeckCount == 0) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Scores a modal choice description (used by OverlayWindowChoiceMode, e.g. WX26-P1-008 Veggie Barrier).
+     */
+    public static double scoreModeChoice(AiBoardSnapshot state, String modeText) {
+        if (modeText == null || modeText.trim().isEmpty()) return 10.0;
+        String t = modeText.toLowerCase();
+        double score = 15.0;
+
+        boolean defending = state != null && (!state.ownTurn || state.phase == open.batoru.core.gameplay.GameConst.GamePhase.ATTACK_DEF);
+        boolean hasOppSigni = state == null || state.countOppSigni() > 0;
+        boolean hasOppUpright = state == null || state.countOppUprightSigni() > 0;
+
+        if (defending) {
+            if (t.contains("disable") || t.contains("can't attack") || t.contains("cannot attack")
+                    || t.contains("would be damaged") || t.contains("instead you aren't damaged")) {
+                score += 65.0;
+            }
+            if (t.contains("banish") || t.contains("down") || t.contains("freeze")
+                    || t.contains("return") || t.contains("power -") || t.contains("-")) {
+                score += hasOppUpright ? 50.0 : (hasOppSigni ? 20.0 : -35.0);
+            }
+        } else {
+            if (t.contains("banish") || t.contains("down") || t.contains("return")) {
+                score += hasOppSigni ? 40.0 : -30.0;
+            }
+        }
+
+        if (t.contains("onto the field")) score += 38.0;
+        if (t.contains("draw") || t.contains("to your hand") || t.contains("add ")) score += 32.0;
+        if (t.contains("ener charge") || t.contains("ener zone")) score += 22.0;
+        if (t.contains("shuffle") && t.contains("trash")) {
+            score += (state != null && state.ownDeckCount <= 10) ? 45.0 : 12.0;
+        }
+
+        // Penalize opponent-SIGNI-only mode if opponent has 0 SIGNI
+        if ((t.contains("opponent's signi") || t.contains("opposing signi"))
+                && !t.contains("lrig") && !hasOppSigni) {
+            score -= 55.0;
+        }
+        return score;
     }
 
     public static CardColor parseColor(String name) {
