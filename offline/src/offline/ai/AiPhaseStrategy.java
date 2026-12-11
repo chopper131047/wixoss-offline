@@ -397,6 +397,11 @@ public final class AiPhaseStrategy {
             case PLAY_SIGNI:
                 mainPhaseActionsThisTurn++;
                 overlayResolver.setPreferredLane(action.targetLane);
+                if (state != null && action.targetLane != null) {
+                    String sName = (action.cardIndex != null && action.cardIndex.getCardReference() != null)
+                            ? action.cardIndex.getCardReference().getName() : action.label;
+                    AiStateSerializer.recordLastEnteredOwnSigni(state.turnCount, action.targetLane, sName);
+                }
                 pc.onCardClicked(action.card3D);
                 return true;
 
@@ -438,8 +443,29 @@ public final class AiPhaseStrategy {
             boolean recOk = hasRec && ab.isRecollectFulfilled();
             String rawDesc = getAbilityRawDescription(ab);
             int ownTrash = getOwnMainTrashCount();
-            return AiBoardEvaluator.isAbilityUsefulForBoard(
-                    state, rawDesc, hasRec, recOk, isDefenseStep, isAttackPreStep, ownTrash);
+            if (!AiBoardEvaluator.isAbilityUsefulForBoard(
+                    state, rawDesc, hasRec, recOk, isDefenseStep, isAttackPreStep, ownTrash)) {
+                return false;
+            }
+            // Conditional under-card power-match Lancer (e.g. WX26-P1-105 Code Eat Sesame Oil @A [G][X]):
+            // Only activate when a SIGNI under this card actually matches the facing opponent SIGNI's power!
+            String descLow = rawDesc != null ? rawDesc.toLowerCase() : "";
+            if (state != null && (descLow.contains("equal to the power of signi under")
+                    || descLow.contains("このシグニの下にあるシグニと同じパワー")
+                    || descLow.contains("相同力量的精灵"))) {
+                CardIndex src = AiAbilityClassifier.resolveSourceCardIndex(ab);
+                if (src != null) {
+                    SIGNIZonePosition pos = SIGNIZonePosition.getSIGNIPositionByCardLocation(src.getLocation());
+                    AiStateSerializer.LaneSnapshot opp = (pos != null) ? state.getOppLane(pos) : null;
+                    if (opp == null || !opp.occupied) return false;
+                    int underMatches = new open.batoru.core.gameplay.pickers.TargetFilter()
+                            .own().SIGNI().under(src)
+                            .except(open.batoru.data.CardConst.CardType.SPELL)
+                            .withPower(opp.power).getValidTargetsCount(true);
+                    if (underMatches <= 0) return false;
+                }
+            }
+            return true;
         } catch (Exception e) {
             return true;
         }

@@ -252,6 +252,15 @@ public final class AiMainPhasePlanner {
             }
         }
 
+        // Strict guard for opponent SIGNI-zone attack lock abilities (e.g. WX26-P2-007 Gigantic Salvo $T2):
+        // Never waste Exceed when all 3 opponent SIGNI zones are already locked this turn!
+        String actDescLow = p.activeDescription != null ? p.activeDescription.toLowerCase() : "";
+        if (p.blocksDamageOrAttack
+                && (actDescLow.contains("signi zone") || actDescLow.contains("シグニゾーン") || actDescLow.contains("精灵区"))
+                && AiStateSerializer.countLockedOppSigniZonesThisTurn(state.turnCount) >= 3) {
+            return -100.0;
+        }
+
         // Strict guard for self-targeted combat keyword grants ("this SIGNI gains Lancer/Assassin/Double Crush"):
         // Never pay Coins/Ener when the source SIGNI already has it, is downed, or faces an empty/unmatchable lane!
         if (sourceLane != null && p.targetsThisSigniOnly && p.isNonStackableKeywordGrant()) {

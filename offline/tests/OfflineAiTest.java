@@ -6,6 +6,7 @@ import offline.ai.AiDecisionProvider.AiCardOption;
 import offline.ai.AiDecisionProvider.AiCatalogOption;
 import offline.ai.AiDecisionProvider.AiFreeAction;
 import offline.ai.AiDecisionProvider.AiPromptContext;
+import offline.ai.AiDecisionProvider.AiZoneOption;
 import offline.ai.AiDecisionProvider.FreeActionKind;
 import offline.ai.AiDecisionProvider.PromptKind;
 import offline.ai.AiDifficulty;
@@ -72,6 +73,7 @@ public final class OfflineAiTest {
         testSmartAttackOrdering();
         testLlmResponseParserAndFallback();
         testTurnPlanAndTwoTurnLookahead();
+        testExchangeEnhanceGiganticSalvoAndSesameOil();
         testCompactJsonSerialization();
 
         System.out.println("============================================");
@@ -976,5 +978,102 @@ public final class OfflineAiTest {
 
         AiTurnLookahead.reset();
         System.out.println("[PASS] testTurnPlanAndTwoTurnLookahead");
+    }
+
+    private static void testExchangeEnhanceGiganticSalvoAndSesameOil() {
+        AiStateSerializer.resetDefenseTracking();
+        HeuristicDecisionProvider hard = new HeuristicDecisionProvider(AiDifficulty.HARD);
+
+        // 1. WX25-P1-046 Exchange Enhance: actively cycles dead/duplicate/off-curve cards while keeping Servant & playable curve!
+        AiCardOption servant1 = new AiCardOption(0, null, null, "Servant #", "WX26-P1-122", "SIGNI",
+                1, 3000, "COLORLESS", true, CardLocation.HAND, true, false, false);
+        AiCardOption playableLv2 = new AiCardOption(1, null, null, "Code Eat Peach Tart", "WX26-P1-099", "SIGNI",
+                2, 8000, "GREEN", true, CardLocation.HAND, false, false, false, true, false, false, false, false, false, "@E: Search + Acce");
+        AiCardOption deadLv3Copy1 = new AiCardOption(2, null, null, "Code Order Omurice", "WX26-P1-061", "SIGNI",
+                3, 12000, "GREEN", true, CardLocation.HAND, false, false, false, true, true, false, false, false, false, "@E: Acce");
+        AiCardOption deadLv3Copy2 = new AiCardOption(3, null, null, "Code Order Omurice", "WX26-P1-061", "SIGNI",
+                3, 12000, "GREEN", true, CardLocation.HAND, false, false, false, true, true, false, false, false, false, "@E: Acce");
+        AiCardOption vanillaLv1 = new AiCardOption(4, null, null, "Vanilla Lv1", "WX26-P1-100", "SIGNI",
+                1, 3000, "GREEN", true, CardLocation.HAND, false, false, false);
+        List<AiCardOption> hand = Arrays.asList(servant1, playableLv2, deadLv3Copy1, deadLv3Copy2, vanillaLv1);
+        AiBoardSnapshot lv2Board = new AiBoardSnapshot(
+                4, GamePhase.MAIN, true, false, 2, 5.0, 0, "GREEN", false,
+                5, 5, hand.size(), 5, 25, 25, 3, 3,
+                new EnumMap<>(CardColor.class),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Lv2 SIGNI", 2, 8000, false)),
+                Collections.emptyList(),
+                1, 4, 4, 2, false, 2, new EnumMap<>(CardColor.class), 1, hand);
+        AiPromptContext exCtx = new AiPromptContext(PromptKind.TARGET_CARD, "Return to deck",
+                "Put up to 5 cards from your hand on the bottom of your deck in any order", TargetHint.BOTTOM, true);
+        double keepServantScore = AiBoardEvaluator.scoreHandCycleReturn(lv2Board, servant1);
+        double keepLv2Score = AiBoardEvaluator.scoreHandCycleReturn(lv2Board, playableLv2);
+        double cycleDupLv3Score = AiBoardEvaluator.scoreHandCycleReturn(lv2Board, deadLv3Copy2);
+        double cycleVanillaScore = AiBoardEvaluator.scoreHandCycleReturn(lv2Board, vanillaLv1);
+        assertTrue(keepServantScore < -20.0, "Exchange Enhance keeps sole Servant #: " + keepServantScore);
+        assertTrue(keepLv2Score < -10.0, "Exchange Enhance keeps playable Enter Lv2: " + keepLv2Score);
+        assertTrue(cycleDupLv3Score > 15.0, "Exchange Enhance actively cycles duplicate unplayable Lv3: " + cycleDupLv3Score);
+        assertTrue(cycleVanillaScore > 15.0, "Exchange Enhance actively cycles weak vanilla Lv1: " + cycleVanillaScore);
+        List<Integer> exPicks = hard.chooseCardIndices(lv2Board, exCtx, hand, 0, 1);
+        assertTrue(exPicks.size() == 1 && (exPicks.get(0) == 2 || exPicks.get(0) == 3 || exPicks.get(0) == 4),
+                "Exchange Enhance loop picks a dead/duplicate card instead of skipping with 0: " + exPicks);
+
+        // 2. WX26-P2-007 Gigantic Salvo #2: never locks the same opponent SIGNI zone twice in the same turn!
+        AiBoardSnapshot salvoBoard = makeBoard(3, 4, 4, 5,
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Omurice", 3, 12000, false)),
+                Arrays.asList(
+                        new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Opp Left", 2, 8000, false),
+                        new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp Center", 3, 12000, false),
+                        new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Opp Right", 1, 3000, false)));
+        List<AiZoneOption> oppZones = Arrays.asList(
+                new AiZoneOption(0, null, SIGNIZonePosition.LEFT, false, true, 8000, false, 0),
+                new AiZoneOption(1, null, SIGNIZonePosition.CENTER, false, true, 12000, true, 12000),
+                new AiZoneOption(2, null, SIGNIZonePosition.RIGHT, false, true, 3000, false, 0));
+        AiPromptContext zoneCtx = new AiPromptContext(PromptKind.TARGET_ZONE, "Zone", "", null, false);
+        List<Integer> zPick1 = hard.chooseZoneIndices(salvoBoard, zoneCtx, oppZones, 1, 1);
+        assertEquals(1, zPick1.size(), "Gigantic Salvo 1st lock picks 1 zone");
+        SIGNIZonePosition firstLocked = oppZones.get(zPick1.get(0)).position;
+        AiStateSerializer.recordLockedOppSigniZone(salvoBoard.turnCount, firstLocked);
+
+        List<Integer> zPick2 = hard.chooseZoneIndices(salvoBoard, zoneCtx, oppZones, 1, 1);
+        assertEquals(1, zPick2.size(), "Gigantic Salvo 2nd lock picks 1 zone");
+        SIGNIZonePosition secondLocked = oppZones.get(zPick2.get(0)).position;
+        assertTrue(secondLocked != firstLocked,
+                "Gigantic Salvo 2nd lock MUST choose a DIFFERENT opponent SIGNI zone! first=" + firstLocked + ", second=" + secondLocked);
+        AiStateSerializer.recordLockedOppSigniZone(salvoBoard.turnCount, secondLocked);
+
+        List<Integer> zPick3 = hard.chooseZoneIndices(salvoBoard, zoneCtx, oppZones, 1, 1);
+        SIGNIZonePosition thirdLocked = oppZones.get(zPick3.get(0)).position;
+        assertTrue(thirdLocked != firstLocked && thirdLocked != secondLocked,
+                "3rd lock picks the remaining 3rd zone: " + thirdLocked);
+        AiStateSerializer.recordLockedOppSigniZone(salvoBoard.turnCount, thirdLocked);
+        assertEquals(3, AiStateSerializer.countLockedOppSigniZonesThisTurn(salvoBoard.turnCount),
+                "All 3 opponent SIGNI zones tracked as locked");
+
+        // 3. WX26-P1-105 Code Eat Sesame Oil: picks Trash Green SIGNI matching facing opponent power + 2nd distinct opp power!
+        AiBoardSnapshot sesameBoard = makeBoard(3, 5, 4, 4,
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Code Eat Sesame Oil", 3, 12000, false)),
+                Arrays.asList(
+                        new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Opp Boss", 3, 12000, false),
+                        new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp Blocker", 2, 8000, false),
+                        new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Opp Small", 1, 3000, false)));
+        AiStateSerializer.recordLastEnteredOwnSigni(sesameBoard.turnCount, SIGNIZonePosition.CENTER, "Code Eat Sesame Oil");
+        List<AiCardOption> trashGreen = Arrays.asList(
+                new AiCardOption(0, null, null, "Small 3k", "WX26-P1-101", "SIGNI", 1, 3000, "GREEN", true, CardLocation.TRASH, false, false, false),
+                new AiCardOption(1, null, null, "Mid 5k", "WX26-P1-102", "SIGNI", 2, 5000, "GREEN", true, CardLocation.TRASH, false, false, false),
+                new AiCardOption(2, null, null, "BlockerMatch 8k #1", "WX26-P1-099", "SIGNI", 2, 8000, "GREEN", true, CardLocation.TRASH, false, false, false),
+                new AiCardOption(3, null, null, "BlockerMatch 8k #2", "WX26-P1-099", "SIGNI", 2, 8000, "GREEN", true, CardLocation.TRASH, false, false, false),
+                new AiCardOption(4, null, null, "BossMatch 12k", "WX26-P1-061", "SIGNI", 3, 12000, "GREEN", true, CardLocation.TRASH, false, false, false));
+        AiPromptContext underCtx = new AiPromptContext(PromptKind.SEARCH_DECK, "Trash",
+                "Target up to 2 green SIGNI from your trash, and put them under this SIGNI.", TargetHint.UNDER, true);
+        List<Integer> sesamePicks = hard.chooseCardIndices(sesameBoard, underCtx, trashGreen, 0, 2);
+        assertEquals(2, sesamePicks.size(), "Sesame Oil picks 2 distinct-power green SIGNI from trash");
+        int p1 = (int) trashGreen.get(sesamePicks.get(0)).power;
+        int p2 = (int) trashGreen.get(sesamePicks.get(1)).power;
+        assertEquals(8000, p1, "Sesame Oil Pick #1 MUST match facing opponent SIGNI power (8000), got " + p1);
+        assertTrue(p2 != 8000 && (p2 == 12000 || p2 == 3000),
+                "Sesame Oil Pick #2 MUST be a distinct opponent SIGNI power (12000/3000, not duplicate 8000), got " + p2);
+
+        AiStateSerializer.resetDefenseTracking();
+        System.out.println("[PASS] testExchangeEnhanceGiganticSalvoAndSesameOil");
     }
 }

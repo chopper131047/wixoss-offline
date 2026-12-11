@@ -4,8 +4,10 @@ import offline.ai.AiStateSerializer.AiBoardSnapshot;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 
 /**
  * Default Phase 2 Tactical Heuristic implementation of AiDecisionProvider.
@@ -72,6 +74,46 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
             effMin = Math.max(effMin, Math.min(1, effMax));
         }
 
+        // Iterative distinct-power selection for putting Trash SIGNI under our SIGNI (e.g. WX26-P1-105 Code Eat Sesame Oil):
+        // Pick #1 matches the facing opponent SIGNI power; Pick #2 covers a SECOND DISTINCT opponent SIGNI power!
+        boolean isTrashUnderPick = effMax >= 1 && !candidates.isEmpty()
+                && candidates.get(0).isOwnCard
+                && candidates.get(0).location == open.batoru.core.gameplay.GameConst.CardLocation.TRASH
+                && (ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.UNDER
+                || (ctx.description != null && (ctx.description.toLowerCase().contains("under this signi")
+                || ctx.description.contains("の下に置") || ctx.description.contains("下面"))));
+        if (isTrashUnderPick) {
+            Set<Integer> pickedPowers = new HashSet<>();
+            Set<Integer> pickedIndices = new HashSet<>();
+            while (result.size() < effMax) {
+                AiCardOption bestOpt = null;
+                double bestScore = Double.NEGATIVE_INFINITY;
+                for (AiCardOption c : candidates) {
+                    if (pickedIndices.contains(c.index)) continue;
+                    double s = AiBoardEvaluator.scoreTrashUnderCard(state, c, pickedPowers) + noise(4.0);
+                    if (s > bestScore) {
+                        bestScore = s;
+                        bestOpt = c;
+                    }
+                }
+                if (bestOpt == null) break;
+                if (result.size() < effMin || bestScore > 5.0) {
+                    result.add(bestOpt.index);
+                    pickedIndices.add(bestOpt.index);
+                    pickedPowers.add((int) Math.round(bestOpt.power));
+                } else {
+                    break;
+                }
+            }
+            return result;
+        }
+
+        boolean isHandCycle = (ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.BOTTOM
+                || ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.TOP)
+                && !candidates.isEmpty()
+                && candidates.get(0).location == open.batoru.core.gameplay.GameConst.CardLocation.HAND;
+        double jitter = isHandCycle ? 3.0 : 15.0;
+
         List<ScoredIndex> scored = new ArrayList<>(candidates.size());
         for (AiCardOption c : candidates) {
             double s;
@@ -89,7 +131,7 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                     s = AiBoardEvaluator.scoreTargetCard(state, ctx, c, ctx.targetHint);
                     break;
             }
-            scored.add(new ScoredIndex(c.index, s + noise(15.0)));
+            scored.add(new ScoredIndex(c.index, s + noise(jitter)));
         }
         scored.sort(Comparator.comparingDouble((ScoredIndex si) -> si.score).reversed());
 

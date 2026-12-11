@@ -13,7 +13,9 @@ import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
 import open.batoru.core.gameplay.pickers.TargetFilter.TargetHint;
 import open.batoru.data.CardConst.CardColor;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -390,9 +392,16 @@ public final class AiBoardEvaluator {
         }
 
         // 2. Returning own HAND cards to bottom/top of deck for hand-refresh (e.g. WX25-P1-046 Exchange Enhance):
-        //    Only return weak/dead/duplicate cards (keep Servants & playable curve cards!).
+        //    Actively cycle dead/duplicate/off-curve cards while keeping Servants and key playable curve cards!
         if ((hint == TargetHint.BOTTOM || hint == TargetHint.TOP) && c.location == CardLocation.HAND) {
-            return 34.0 - evaluateCardKeepValue(state, c);
+            return scoreHandCycleReturn(state, c);
+        }
+
+        // 2a. Putting own TRASH cards under a SIGNI (e.g. WX26-P1-105 Code Eat Sesame Oil):
+        //     Match the exact power of the opponent's SIGNI across from our SIGNI (and other opponent SIGNI)!
+        if (c.location == CardLocation.TRASH
+                && (hint == TargetHint.UNDER || descLow.contains("under this signi") || descLow.contains("の下に置") || descLow.contains("下面"))) {
+            return scoreTrashUnderCard(state, c, null);
         }
 
         // 2b. Forced sacrifice / discard / trash / self-bounce on OWN card -> pick WEAKEST / lowest keep value
@@ -755,6 +764,169 @@ public final class AiBoardEvaluator {
     }
 
     /**
+     * Evaluates returning a card from HAND to bottom/top of deck for hand-cycling effects
+     * (e.g. WX25-P1-046 Exchange Enhance: put up to 5 cards from hand to bottom, draw that many + 1).
+     * Positive score (> 5.0) = actively cycle this card away for a fresh draw;
+     * Negative score = KEEP this card in hand.
+     */
+    public static double scoreHandCycleReturn(AiBoardSnapshot state, AiCardOption c) {
+        if (c == null) return -50.0;
+        int effLv = getEffectiveTurnLevel(state);
+        int sameNameInHand = 0;
+        int sameLevelSigniInHand = 0;
+        int servantsInHand = state != null ? state.ownServantsInHand : 0;
+        int playableThisTurn = 0;
+        if (state != null && state.ownHandCards != null && !state.ownHandCards.isEmpty()) {
+            int countedServants = 0;
+            for (AiCardOption hc : state.ownHandCards) {
+                if (hc.isServant) countedServants++;
+                if (!c.name.isEmpty() && c.name.equals(hc.name)) sameNameInHand++;
+                if ("SIGNI".equals(hc.cardType) && !hc.isServant) {
+                    if (hc.level == c.level) sameLevelSigniInHand++;
+                    if (hc.level <= effLv) playableThisTurn++;
+                }
+            }
+            servantsInHand = Math.max(servantsInHand, countedServants);
+        }
+
+        // 1. Servants (Guard): ALWAYS keep 1-2 Guards; cycle 3rd+ surplus Guard!
+        if (c.isServant) {
+            if (servantsInHand >= 3) return 28.0;
+            return (servantsInHand <= 1) ? -48.0 : -26.0;
+        }
+
+        int emptyLanes = state != null ? Math.max(0, 3 - state.countOwnSigni()) : 3;
+        boolean boardFull = (emptyLanes == 0);
+        String sumLow = c.abilitySummary != null ? c.abilitySummary.toLowerCase() : "";
+        boolean hasStrongText = c.hasEnterAbility || c.hasOnAttackAbility || c.hasLancer
+                || c.hasAssassin || c.hasDoubleCrush
+                || sumLow.contains("draw") || sumLow.contains("search") || sumLow.contains("banish")
+                || sumLow.contains("ener") || sumLow.contains("under this");
+
+        if ("SIGNI".equals(c.cardType)) {
+            double score = 0.0;
+
+            if (c.level >= effLv + 2) {
+                // Unplayable for 2+ turns (e.g. Lv3 SIGNI at LRIG Lv1) -> always cycle!
+                score = 46.0;
+            } else if (c.level == effLv + 1) {
+                // Next turn's curve (e.g. Lv3 at LRIG Lv2): keep 1 strong copy, cycle extra copies!
+                if (sameLevelSigniInHand >= 2 || sameNameInHand >= 2) {
+                    score = 30.0;
+                } else {
+                    score = hasStrongText ? -18.0 : 12.0;
+                }
+            } else if (c.level < effLv - 1) {
+                // Outdated low-level SIGNI late game (e.g. Lv1 at LRIG Lv3) -> prime cycle fodder!
+                score = (boardFull || sameLevelSigniInHand >= 2 || !hasStrongText) ? 34.0 : 16.0;
+            } else if (c.level == effLv - 1) {
+                // Secondary curve (e.g. Lv1 at Lv2, or Lv2 at Lv3)
+                if (boardFull) {
+                    score = hasStrongText ? 12.0 : 28.0;
+                } else if (sameNameInHand >= 2 || sameLevelSigniInHand >= 3) {
+                    score = 26.0;
+                } else if (!hasStrongText && c.power <= 5000.0) {
+                    score = 22.0;
+                } else if (playableThisTurn > emptyLanes + 1) {
+                    score = 14.0;
+                } else {
+                    score = -16.0;
+                }
+            } else {
+                // Headline curve level (c.level == effLv, e.g. Lv2 at Lv2, Lv3 at Lv3)
+                if (sameNameInHand >= 2 && (boardFull || sameNameInHand >= 3)) {
+                    score = 22.0;
+                } else if (boardFull && !hasStrongText && c.power <= 8000.0) {
+                    score = 18.0;
+                } else if (sameNameInHand >= 2 && playableThisTurn > emptyLanes + 1) {
+                    score = 14.0;
+                } else {
+                    score = hasStrongText ? -32.0 : -14.0;
+                }
+            }
+
+            // Extra duplicate bonus to avoid holding 2-3 copies of the same SIGNI
+            if (sameNameInHand >= 2 && score > -20.0) {
+                score += 10.0;
+            }
+            return score;
+        }
+
+        // Spells: keep strong utility spells, cycle low-impact or duplicate spells
+        if ("SPELL".equals(c.cardType)) {
+            boolean highValueSpell = sumLow.contains("draw") || sumLow.contains("look at")
+                    || sumLow.contains("search") || sumLow.contains("banish") || sumLow.contains("onto the field");
+            if (sameNameInHand >= 2) return 18.0;
+            return highValueSpell ? -20.0 : 16.0;
+        }
+        return 10.0;
+    }
+
+    /**
+     * Evaluates selecting a Trash SIGNI to put UNDER our SIGNI (e.g. WX26-P1-105 Code Eat Sesame Oil,
+     * whose @A [G][X] grants Lancer specifically against opponent SIGNI matching the power of SIGNI under it).
+     * Heavily prioritizes:
+     *   1) Exact power match with the opponent SIGNI directly across from the active/newly-entered SIGNI
+     *   2) Exact power match with any other opponent SIGNI on the field
+     *   3) Distinct power coverage (strongly penalizing duplicate powers when picking 2 cards!)
+     */
+    public static double scoreTrashUnderCard(AiBoardSnapshot state, AiCardOption c, Set<Integer> alreadyPickedPowers) {
+        if (c == null) return -100.0;
+        int candPower = (int) Math.round(c.power);
+
+        // Penalize picking a 2nd card with the exact same power as one already chosen (cover 2 distinct powers!)
+        if (alreadyPickedPowers != null && alreadyPickedPowers.contains(candPower)) {
+            return -160.0 + (c.level * 2.0);
+        }
+
+        LaneSnapshot sourceLane = resolveTrashUnderSourceLane(state);
+        LaneSnapshot oppFacing = (state != null && sourceLane != null) ? state.getOppLane(sourceLane.pos) : null;
+        double sourcePower = (sourceLane != null && sourceLane.occupied) ? sourceLane.power : 12000.0;
+
+        // 1. Exact match with directly facing opponent SIGNI -> top priority!
+        if (oppFacing != null && oppFacing.occupied && (int) Math.round(oppFacing.power) == candPower) {
+            return (oppFacing.power <= sourcePower) ? 280.0 : 210.0;
+        }
+
+        // 2. Exact match with ANY other occupied opponent SIGNI on the field
+        if (state != null) {
+            for (LaneSnapshot opp : state.oppLanes) {
+                if (opp.occupied && (int) Math.round(opp.power) == candPower) {
+                    return (opp.power <= sourcePower) ? 155.0 : 120.0;
+                }
+            }
+        }
+
+        // 3. No exact opponent match on board right now -> prefer high-frequency WIXOSS power tiers
+        //    likely to be played next turn (12000, 8000, 10000, 5000, 3000)
+        if (candPower == 12000) return 58.0;
+        if (candPower == 8000) return 52.0;
+        if (candPower == 10000) return 46.0;
+        if (candPower == 5000) return 38.0;
+        if (candPower == 3000) return 30.0;
+        return 20.0 + Math.min(20.0, candPower / 600.0);
+    }
+
+    private static LaneSnapshot resolveTrashUnderSourceLane(AiBoardSnapshot state) {
+        if (state == null) return null;
+        // 1. Prefer the exact lane where a SIGNI just entered this turn (e.g. Sesame Oil @E)
+        SIGNIZonePosition lastPos = AiStateSerializer.getLastEnteredOwnSigniPos(state);
+        if (lastPos != null) {
+            LaneSnapshot l = state.getOwnLane(lastPos);
+            if (l != null && l.occupied) return l;
+        }
+        // 2. Fallback: find an upright Code Eat Sesame Oil on our field
+        for (LaneSnapshot l : state.ownLanes) {
+            if (!l.occupied || l.name == null) continue;
+            String ln = l.name.toLowerCase();
+            if (ln.contains("sesame oil") || ln.contains("ゴマアブラ") || ln.contains("胡麻油")) {
+                return l;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Evaluates selecting a FieldZone (e.g., ActionManualTargetZone).
      */
     public static double scoreZoneOption(AiBoardSnapshot state, AiZoneOption z) {
@@ -766,7 +938,22 @@ public final class AiBoardEvaluator {
             if (!z.oppLaneOccupied) score += 15.0;
             else score += 5.0;
         } else {
-            if (z.isOccupied) score += 30.0 + (z.currentSigniPower / 500.0);
+            // NEVER pick an opponent SIGNI zone we ALREADY locked this turn (e.g. WX26-P2-007 Gigantic Salvo $T2)!
+            if (state != null && z.position != null
+                    && AiStateSerializer.isOppSigniZoneLockedThisTurn(state.turnCount, z.position)) {
+                return -500.0;
+            }
+            score += 15.0;
+            if (z.isOccupied) {
+                score += 40.0 + (z.currentSigniPower / 400.0);
+            }
+            // Prefer locking an opponent zone facing our empty lane (blocks guaranteed damage next turn!)
+            if (!z.oppLaneOccupied) {
+                score += 18.0;
+            }
+            // Mild deterministic tie-break (CENTER > LEFT > RIGHT) when multiple empty lanes remain
+            if (z.position == SIGNIZonePosition.CENTER) score += 3.0;
+            else if (z.position == SIGNIZonePosition.LEFT) score += 1.5;
         }
         return score;
     }

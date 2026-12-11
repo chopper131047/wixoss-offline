@@ -61,8 +61,15 @@ public final class AiStateSerializer {
     // Per-turn Defense Step tracking (prevents double-targeting disabled attackers & spamming 3 ARTS in 1 turn)
     private static int trackedDefenseTurn = -1;
     private static final Set<Integer> neutralizedOppCardIdsThisTurn = new HashSet<>();
+    private static final Set<SIGNIZonePosition> lockedOppSigniZonesThisTurn = new HashSet<>();
     private static int activeDamageBlocksThisTurn = 0;
     private static int defenseArtsUsedThisTurn = 0;
+
+    // Recently entered own SIGNI lane (so Enter abilities like WX26-P1-105 Code Eat Sesame Oil know
+    // which exact lane they just landed in and match Trash card powers against the facing opponent SIGNI!)
+    private static int lastEnteredOwnSigniTurn = -1;
+    private static SIGNIZonePosition lastEnteredOwnSigniPos = null;
+    private static String lastEnteredOwnSigniName = "";
 
     // Pending Acce/Accessory attach target tracking (remembers which own SIGNI was just targeted in step 1
     // so step 2 — CardCatalog or SearchDeck — picks the optimal Acce for THAT exact SIGNI & lane!)
@@ -246,10 +253,49 @@ public final class AiStateSerializer {
         if (turnCount != trackedDefenseTurn) {
             trackedDefenseTurn = turnCount;
             neutralizedOppCardIdsThisTurn.clear();
+            lockedOppSigniZonesThisTurn.clear();
             activeDamageBlocksThisTurn = 0;
             defenseArtsUsedThisTurn = 0;
             pendingAttachTarget = null;
+            lastEnteredOwnSigniTurn = -1;
+            lastEnteredOwnSigniPos = null;
+            lastEnteredOwnSigniName = "";
         }
+    }
+
+    public static synchronized void recordLockedOppSigniZone(int turnCount, SIGNIZonePosition pos) {
+        if (pos == null) return;
+        syncDefenseTurn(turnCount);
+        lockedOppSigniZonesThisTurn.add(pos);
+    }
+
+    public static synchronized boolean isOppSigniZoneLockedThisTurn(int turnCount, SIGNIZonePosition pos) {
+        if (pos == null || turnCount != trackedDefenseTurn) return false;
+        return lockedOppSigniZonesThisTurn.contains(pos);
+    }
+
+    public static synchronized int countLockedOppSigniZonesThisTurn(int turnCount) {
+        if (turnCount != trackedDefenseTurn) return 0;
+        return lockedOppSigniZonesThisTurn.size();
+    }
+
+    public static synchronized void recordLastEnteredOwnSigni(int turnCount, SIGNIZonePosition pos, String name) {
+        if (pos == null) return;
+        syncDefenseTurn(turnCount);
+        lastEnteredOwnSigniTurn = turnCount;
+        lastEnteredOwnSigniPos = pos;
+        lastEnteredOwnSigniName = name != null ? name : "";
+    }
+
+    public static synchronized SIGNIZonePosition getLastEnteredOwnSigniPos(AiBoardSnapshot state) {
+        if (lastEnteredOwnSigniPos == null) return null;
+        if (state != null && lastEnteredOwnSigniTurn != state.turnCount) return null;
+        return lastEnteredOwnSigniPos;
+    }
+
+    public static synchronized String getLastEnteredOwnSigniName(AiBoardSnapshot state) {
+        if (state != null && lastEnteredOwnSigniTurn != state.turnCount) return "";
+        return lastEnteredOwnSigniName;
     }
 
     public static synchronized void recordNeutralizedOppCard(int turnCount, int cardId) {
@@ -272,9 +318,13 @@ public final class AiStateSerializer {
     public static synchronized void resetDefenseTracking() {
         trackedDefenseTurn = -1;
         neutralizedOppCardIdsThisTurn.clear();
+        lockedOppSigniZonesThisTurn.clear();
         activeDamageBlocksThisTurn = 0;
         defenseArtsUsedThisTurn = 0;
         pendingAttachTarget = null;
+        lastEnteredOwnSigniTurn = -1;
+        lastEnteredOwnSigniPos = null;
+        lastEnteredOwnSigniName = "";
     }
 
     public static final class LaneSnapshot {

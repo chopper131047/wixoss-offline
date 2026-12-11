@@ -744,7 +744,8 @@ public final class AiOverlayResolver {
         }
 
         PromptKind kind = refinePromptKind(inferPromptKind(title, desc, PromptKind.SEARCH_DECK), validOpts);
-        TargetHint hint = refineTargetHint(inferTargetHint(title, desc), title, desc, validOpts);
+        TargetHint liveHint = getActiveActionTargetHint();
+        TargetHint hint = (liveHint != null) ? liveHint : refineTargetHint(inferTargetHint(title, desc), title, desc, validOpts);
         AiPromptContext ctx = new AiPromptContext(kind, title, desc, hint, minPicks == 0);
         List<Integer> chosen = adjustForChoiceLogic(
                 provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
@@ -859,7 +860,8 @@ public final class AiOverlayResolver {
         }
 
         PromptKind kind = refinePromptKind(inferPromptKind(title, desc, PromptKind.TARGET_CARD), validOpts);
-        TargetHint hint = refineTargetHint(inferTargetHint(title, desc), title, desc, validOpts);
+        TargetHint liveHint = getActiveActionTargetHint();
+        TargetHint hint = (liveHint != null) ? liveHint : refineTargetHint(inferTargetHint(title, desc), title, desc, validOpts);
         AiPromptContext ctx = new AiPromptContext(kind, title, desc, hint, minPicks == 0);
         List<Integer> chosen = adjustForChoiceLogic(
                 provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
@@ -1079,13 +1081,31 @@ public final class AiOverlayResolver {
             validZones.add(fz);
             boolean own = !fz.isFlipped();
             SIGNIZonePosition pos = SIGNIZonePosition.getSIGNIPositionByCardLocation(fz.getZoneLocation());
-            LaneSnapshot ownL = pos != null ? state.getOwnLane(pos) : null;
-            LaneSnapshot oppL = pos != null ? state.getOppLane(pos) : null;
+            LaneSnapshot ownL;
+            LaneSnapshot oppL;
+            if (own) {
+                ownL = (pos != null) ? state.getOwnLane(pos) : null;
+                oppL = (pos != null) ? state.getOppLane(pos) : null;
+            } else {
+                // For opponent's SIGNI zone at pos, the SIGNI IN this zone is oppL(pos),
+                // and our facing lane is ownL(opposite(pos))!
+                oppL = null;
+                if (pos != null && state != null) {
+                    for (LaneSnapshot l : state.oppLanes) {
+                        if (l.pos == pos) { oppL = l; break; }
+                    }
+                }
+                SIGNIZonePosition facingOwnPos = SIGNIZonePosition.getOppositeSIGNIPosition(pos);
+                ownL = (facingOwnPos != null && state != null) ? state.getOwnLane(facingOwnPos) : null;
+            }
+            double curPower = own ? (ownL != null ? ownL.power : 0) : (oppL != null ? oppL.power : 0);
+            boolean facingOccupied = own ? (oppL != null && oppL.occupied) : (ownL != null && ownL.occupied);
+            double facingPower = own ? (oppL != null ? oppL.power : 0) : (ownL != null ? ownL.power : 0);
             validOpts.add(new AiZoneOption(idx, fz, pos, own,
                     fz.getTopCard() != null,
-                    ownL != null ? ownL.power : 0,
-                    oppL != null && oppL.occupied,
-                    oppL != null ? oppL.power : 0));
+                    curPower,
+                    facingOccupied,
+                    facingPower));
         }
 
         if (validZones.isEmpty()) {
@@ -1111,13 +1131,21 @@ public final class AiOverlayResolver {
         } else {
             AiPromptContext ctx = new AiPromptContext(PromptKind.TARGET_ZONE, "Zone", "", null, minPicks == 0);
             List<Integer> picks = provider.chooseZoneIndices(state, ctx, validOpts, minPicks, maxPicks);
-            log("ZonePicker (valid=" + validZones.size() + ", min=" + minPicks + ") -> picking " + picks.size());
+            StringBuilder pickedNames = new StringBuilder();
             for (int idx : picks) {
                 if (isPickerLocked(picker)) break;
                 if (idx >= 0 && idx < validZones.size()) {
+                    AiZoneOption zOpt = validOpts.get(idx);
                     picker.pick(validZones.get(idx));
+                    if (!zOpt.isOwnZone && zOpt.position != null && state != null) {
+                        AiStateSerializer.recordLockedOppSigniZone(state.turnCount, zOpt.position);
+                    }
+                    if (pickedNames.length() > 0) pickedNames.append(',');
+                    pickedNames.append(zOpt.isOwnZone ? "OWN:" : "OPP:").append(zOpt.position);
                 }
             }
+            log("ZonePicker (valid=" + validZones.size() + ", min=" + minPicks + ") -> picking " + picks.size()
+                    + (pickedNames.length() > 0 ? " [" + pickedNames + "]" : ""));
         }
 
         // Safety fallback: if validator/picker still needs more picks, pick remaining valid zones
@@ -1235,8 +1263,29 @@ public final class AiOverlayResolver {
         return fallback;
     }
 
+    @SuppressWarnings("unchecked")
+    private static TargetHint getActiveActionTargetHint() {
+        try {
+            Game g = Game.getCurrentGame();
+            if (g == null || g.getActionQueue() == null) return null;
+            java.util.NavigableMap<Integer, Object> waiting = getField(g.getActionQueue(), "waitingActions", java.util.NavigableMap.class);
+            if (waiting == null || waiting.isEmpty()) return null;
+            Object activeAction = waiting.firstEntry().getValue();
+            if (activeAction == null) return null;
+            open.batoru.core.gameplay.pickers.TargetFilter tf = getField(activeAction, "filter", open.batoru.core.gameplay.pickers.TargetFilter.class);
+            return (tf != null) ? tf.getHintTargetType() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static TargetHint inferTargetHint(String title, String desc) {
         String s = (title + " " + desc).toLowerCase();
+        // Putting cards under a SIGNI (e.g. WX26-P1-105 Code Eat Sesame Oil: "put them under this SIGNI")
+        if (s.contains("under this signi") || s.contains("put them under") || s.contains("put it under")
+                || s.contains("の下に置") || s.contains("放置到这只精灵的下面") || s.contains("放到这只精灵的下面")) {
+            return TargetHint.UNDER;
+        }
         // Hand-to-deck return (e.g. WX25-P1-046 Exchange Enhance: "from your hand on the bottom of your deck")
         if ((s.contains("from your hand") || s.contains("手札から") || s.contains("从你的手牌"))
                 && (s.contains("bottom") || s.contains("一番下") || s.contains("最下面"))) {
@@ -1292,18 +1341,25 @@ public final class AiOverlayResolver {
                 return TargetHint.HAND;
             }
         }
-        // If all valid targets are in HAND and prompt says bottom/deck (e.g. Exchange Enhance), use TargetHint.BOTTOM
+        // If all valid targets are in HAND and prompt says bottom/deck/order (e.g. Exchange Enhance returnToDeckOrdered), use TargetHint.BOTTOM
         boolean allHand = true;
+        boolean allTrash = true;
         for (AiCardOption o : validOpts) {
-            if (o.location != open.batoru.core.gameplay.GameConst.CardLocation.HAND) {
-                allHand = false;
-                break;
-            }
+            if (o.location != open.batoru.core.gameplay.GameConst.CardLocation.HAND) allHand = false;
+            if (o.location != open.batoru.core.gameplay.GameConst.CardLocation.TRASH) allTrash = false;
         }
         if (allHand) {
             String s = ((title != null ? title : "") + " " + (desc != null ? desc : "")).toLowerCase();
-            if (s.contains("bottom") || s.contains("deck") || s.contains("一番下") || s.contains("デッキ") || s.contains("最下面")) {
+            if (s.contains("bottom") || s.contains("deck") || s.contains("order")
+                    || s.contains("一番下") || s.contains("デッキ") || s.contains("順番")
+                    || s.contains("最下面") || s.contains("顺序")) {
                 return TargetHint.BOTTOM;
+            }
+        }
+        if (allTrash) {
+            String s = ((title != null ? title : "") + " " + (desc != null ? desc : "")).toLowerCase();
+            if (s.contains("under") || s.contains("の下に") || s.contains("下面")) {
+                return TargetHint.UNDER;
             }
         }
         return hint;
