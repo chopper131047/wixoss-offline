@@ -256,6 +256,12 @@ public final class AiMainPhasePlanner {
             }
         }
 
+        // Permanent game-long Emblem ARTS (e.g. Blizzard Wing, Star Dust, Riding Through the Flames,
+        // One Form Divided into Many, Scissor Hands): ALWAYS play FIRST as early as possible (Turn 1+)!
+        if (p.isGameLongEmblem) {
+            return 165.0 - (p.enerCost * 4.0);
+        }
+
         // Strict guard for opponent SIGNI-zone attack lock abilities (e.g. WX26-P2-007 Gigantic Salvo $T2):
         // Never waste Exceed when all 3 opponent SIGNI zones are already locked this turn!
         String actDescLow = p.activeDescription != null ? p.activeDescription.toLowerCase() : "";
@@ -347,8 +353,35 @@ public final class AiMainPhasePlanner {
         double score = 0.0;
 
         // 1. Resource / Info / Ramp effects — HIGHEST priority BEFORE playing SIGNI from hand!
+        AiDeckPlaybook pb = state.deckPlaybook;
         if (p.drawsOrSearches) {
             score += (diff.useThreeLanePlanner && emptyLanes > 0) ? 78.0 : 48.0;
+        }
+        if (p.millsSelf && state.ownDeckCount >= 8) {
+            boolean trashDeck = pb != null && pb.hasMechanic(AiDeckPlaybook.DeckMechanic.TRASH_SYNERGY);
+            score += trashDeck ? 46.0 : 20.0;
+        }
+        if (p.millsOpp && state.oppDeckCount <= 12) {
+            score += (state.oppDeckCount <= 6) ? 45.0 : 22.0;
+        }
+        if (p.gainsCoin) {
+            boolean coinDeck = pb != null && pb.hasMechanic(AiDeckPlaybook.DeckMechanic.COIN_GIMMICK);
+            score += coinDeck ? 30.0 : 18.0;
+        }
+        if (p.oppDiscards && state.oppHandCount > 0) {
+            boolean discDeck = pb != null && pb.hasMechanic(AiDeckPlaybook.DeckMechanic.HAND_DISRUPTION);
+            score += (state.oppHandCount >= 2 ? 42.0 : 26.0) + (discDeck ? 14.0 : 0.0);
+        }
+        if (p.crushesLife && state.oppLifeCloth > 0) {
+            score += lethal ? 95.0 : 68.0;
+        }
+        if (p.isMainPhaseShield) {
+            // Main-phase protective setup (e.g. Tawil Primal: until end of opp next turn, prevent damage)
+            score += (state.ownLifeCloth <= 4) ? 58.0 : 34.0;
+        }
+        if (p.usesSpecialGimmick && score <= 0.0 && !p.blocksDamageOrAttack) {
+            // Deck-specific LRIG/SIGNI engine abilities (e.g. Princess Ripple #F Song Fragment, Virus, Charm, Copy)
+            score += 36.0;
         }
         if (p.movesEnerToHand && !p.drawsOrSearches) {
             // Ener-to-Hand is a resource SWAP (-1 Ener, +1 Hand), not net +1 resource!
@@ -381,10 +414,13 @@ public final class AiMainPhasePlanner {
         if (p.removesOppSigni) {
             if (state.countOppSigni() > 0) {
                 int matchCount = countMatchingOppSigni(state, p);
-                if (matchCount == 0 && !p.isResourceOrInfo()) return -40.0;
+                if (matchCount == 0 && !p.isResourceOrInfo() && !p.oppDiscards && !p.millsSelf && !p.crushesLife) return -40.0;
                 score += 44.0 + Math.min(24.0, matchCount * 10.0);
+                if (p.freezesOpp && pb != null && pb.hasMechanic(AiDeckPlaybook.DeckMechanic.FREEZE_CONTROL)) {
+                    score += 12.0;
+                }
                 if (lethal) score += 25.0;
-            } else if (!p.isResourceOrInfo()) {
+            } else if (!p.isResourceOrInfo() && !p.oppDiscards && !p.millsSelf && !p.crushesLife) {
                 return -40.0;
             }
         }
@@ -455,8 +491,10 @@ public final class AiMainPhasePlanner {
             }
         }
 
-        // If pure defensive block ARTS in Main Phase -> don't waste it!
-        if (p.blocksDamageOrAttack && !p.isResourceOrInfo() && !p.removesOppSigni && !p.deploysSigni && !p.healsOrAddsLife) {
+        // If pure defensive block ARTS in Main Phase (NOT a Main-Phase shield like Tawil Primal) -> don't waste it!
+        if (p.blocksDamageOrAttack && !p.isMainPhaseShield && !p.isResourceOrInfo()
+                && !p.removesOppSigni && !p.deploysSigni && !p.healsOrAddsLife
+                && !p.oppDiscards && !p.millsSelf && !p.crushesLife) {
             return -60.0;
         }
 
@@ -485,17 +523,40 @@ public final class AiMainPhasePlanner {
     }
 
     /**
-     * Scores an Attack-timing LRIG Deck ARTS / Assist LRIG during AI's own ATTACK_PRE step.
+     * Backward-compatible 3-arg Attack-Pre ability scorer.
      */
     public static double scoreAttackPreAbility(AiBoardSnapshot state, AbilityProfile p, AiDifficulty diff) {
+        return scoreAttackPreAbility(state, p, null, diff);
+    }
+
+    /**
+     * Scores an Attack-timing LRIG Deck ARTS / Assist LRIG during AI's own ATTACK_PRE step.
+     * Strictly holds Defense-role ARTS (blocksDamageOrAttack, opponent-turn clauses like Saint Veil,
+     * Playbook DEFENSE_SAVE ARTS, and Attack-timing removal ARTS like Gothically Boundary) for the
+     * opponent's ATTACK_DEF step unless closing out a genuine LETHAL window!
+     */
+    public static double scoreAttackPreAbility(AiBoardSnapshot state, AbilityProfile p, String cardName, AiDifficulty diff) {
         if (state == null || p == null || !diff.useLethalAwareness) return -50.0;
         if (p.hasRecollect && !p.recollectFulfilled && p.isRecollectOnly) return -100.0;
+        if (p.hasOpponentTurnClause) return -80.0;
         if (p.blocksDamageOrAttack && !p.removesOppSigni && !p.buffsOwnSigni && !p.disruptsOppLrig) return -80.0;
 
         AiTurnLookahead.TurnPlan plan = AiTurnLookahead.getOrComputePlan(state, diff);
         AiTurnLookahead.StrategicStance stance = (plan != null) ? plan.stance : null;
         boolean lethal = AiBoardEvaluator.isLethalWindow(state)
                 || stance == AiTurnLookahead.StrategicStance.ALL_IN_LETHAL;
+
+        // Defense-role ARTS (e.g. Saint Veil, Gothically Boundary, Frozen Gear, White Hole, Veggie Barrier):
+        // NEVER burn them on your own non-lethal Attack Pre-Step — save them for opponent's Attack Phase!
+        boolean playbookDefenseSave = (state.deckPlaybook != null && cardName != null
+                && state.deckPlaybook.getArtsTiming(cardName) == AiDeckPlaybook.ArtsTimingRole.DEFENSE_SAVE);
+        boolean isDefensiveRemovalArts = p.isArts && p.removesOppSigni
+                && !p.grantsLancer && !p.grantsAssassin && !p.grantsDoubleCrush
+                && !p.disruptsOppLrig && !p.crushesLife;
+        if ((playbookDefenseSave || p.blocksDamageOrAttack || isDefensiveRemovalArts) && !lethal) {
+            return -60.0;
+        }
+
         int reserve = AiBoardEvaluator.calculateEnerReserve(state, diff);
         if (!lethal && (state.ownEnerTotal - p.enerCost) < reserve) {
             return -20.0;
@@ -519,6 +580,9 @@ public final class AiMainPhasePlanner {
         }
         if (p.disruptsOppLrig && lethal) {
             score = Math.max(score, 70.0);
+        }
+        if (p.crushesLife && state.oppLifeCloth > 0) {
+            score = Math.max(score, lethal ? 85.0 : 40.0);
         }
         score -= p.enerCost * 8.0;
         return score;

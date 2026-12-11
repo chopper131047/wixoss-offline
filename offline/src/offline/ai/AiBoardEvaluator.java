@@ -145,6 +145,17 @@ public final class AiBoardEvaluator {
             val -= 14.0;
         }
 
+        // 5. Playbook-guided card value adjustments (adapts 0ms micro-decisions to ANY deck!)
+        if (state != null && state.deckPlaybook != null) {
+            AiDeckPlaybook pb = state.deckPlaybook;
+            if (pb.isKeyCard(c.name)) {
+                val += 16.0;
+            }
+            if (pb.matchesDominantClass(c.abilitySummary)) {
+                val += 6.0;
+            }
+        }
+
         return val;
     }
 
@@ -167,22 +178,28 @@ public final class AiBoardEvaluator {
         if (c.isServant) {
             return (servantCount >= 3) ? 15.0 : -28.0;
         }
+        double pbAdj = 0.0;
+        if (state != null && state.deckPlaybook != null) {
+            AiDeckPlaybook pb = state.deckPlaybook;
+            if (pb.isMulliganKeep(c.name)) pbAdj -= 24.0;
+            if (pb.isEnerPriority(c.name) && c.level <= 2) pbAdj -= 8.0;
+        }
         if ("SIGNI".equals(c.cardType)) {
             if (c.level == 1) {
                 // Essential Turn 1 play; keep Enter/strong Lv1s, return surplus 4th+ vanilla Lv1
                 double keepBonus = c.hasEnterAbility ? -12.0 : 0.0;
-                return (lv1Count >= 4 && !c.hasEnterAbility) ? 12.0 : (-42.0 + keepBonus);
+                return ((lv1Count >= 4 && !c.hasEnterAbility) ? 12.0 : (-42.0 + keepBonus)) + pbAdj;
             }
             if (c.level == 2) {
                 // If we already have >= 2 Lv1s, keeping a strong Lv2 smooths Turn 2 curve!
-                return (lv1Count >= 2) ? -12.0 : 12.0;
+                return ((lv1Count >= 2) ? -12.0 : 12.0) + pbAdj;
             }
-            return 38.0; // Level 3+ dead early -> mulligan away
+            return 38.0 + pbAdj; // Level 3+ dead early -> mulligan away
         }
         if ("SPELL".equals(c.cardType)) {
-            return 22.0; // Spells are usually less urgent Turn 1 than Lv1 SIGNI
+            return 22.0 + pbAdj; // Spells are usually less urgent Turn 1 than Lv1 SIGNI
         }
-        return 10.0;
+        return 10.0 + pbAdj;
     }
 
     /**
@@ -230,6 +247,19 @@ public final class AiBoardEvaluator {
                 score += 32.0; // Critical color missing for next Grow!
             } else if (lrigColor != CardColor.COLORLESS && cardColor == lrigColor && haveColor < 2) {
                 score += 22.0;
+            }
+        }
+
+        // Playbook-driven Ener Charge priority (e.g. #F Song Fragment cards for Princess Ripple!)
+        if (state != null && state.deckPlaybook != null && !c.isServant) {
+            AiDeckPlaybook pb = state.deckPlaybook;
+            boolean isSongFrag = pb.hasMechanic(AiDeckPlaybook.DeckMechanic.SONG_FRAGMENT)
+                    && c.abilitySummary != null
+                    && (c.abilitySummary.contains("#F") || c.abilitySummary.toLowerCase().contains("song fragment"));
+            if (pb.isEnerPriority(c.name) || isSongFrag) {
+                score += 36.0;
+            } else if (pb.isKeyCard(c.name)) {
+                score -= 12.0;
             }
         }
 
@@ -1235,6 +1265,13 @@ public final class AiBoardEvaluator {
         }
         String text = activeRaw.toLowerCase();
 
+        // Permanent game-long Emblem ARTS (Blizzard Wing, Star Dust, Riding Through the Flames,
+        // One Form Divided into Many, Scissor Hands) are ALWAYS useful on Turn 1 regardless of board state!
+        if (text.contains("during this game, you gain") || text.contains("for the rest of the game")
+                || text.contains("このゲームの間、あなたは") || text.contains("这场游戏期间，你得到")) {
+            return true;
+        }
+
         boolean grantsResource = text.contains("draw")
                 || text.contains("ener charge")
                 || text.contains("look at")
@@ -1369,6 +1406,21 @@ public final class AiBoardEvaluator {
         if (t.contains("ener charge") || t.contains("ener zone")) score += 22.0;
         if (t.contains("shuffle") && t.contains("trash")) {
             score += (state != null && state.ownDeckCount <= 10) ? 45.0 : 12.0;
+        }
+        if (state != null && state.deckPlaybook != null) {
+            AiDeckPlaybook pb = state.deckPlaybook;
+            if (pb.hasMechanic(AiDeckPlaybook.DeckMechanic.TRASH_SYNERGY)
+                    && (t.contains("trash") || t.contains("トラッシュ"))) {
+                score += 18.0;
+            }
+            if (pb.hasMechanic(AiDeckPlaybook.DeckMechanic.HAND_DISRUPTION)
+                    && (t.contains("discard") || t.contains("捨て"))) {
+                score += 22.0;
+            }
+            if (pb.hasMechanic(AiDeckPlaybook.DeckMechanic.FREEZE_CONTROL)
+                    && (t.contains("freeze") || t.contains("凍結"))) {
+                score += 18.0;
+            }
         }
 
         // Penalize opponent-SIGNI-only mode if opponent has 0 SIGNI

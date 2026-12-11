@@ -107,6 +107,12 @@ public final class AiController {
                 stableIdleTicks = 0;
                 return;
             }
+            // If an async LLM overlay or free-action request is currently in-flight, wait cleanly
+            // without running Step 2 idle-phase actions or emitting false [AI-DIAG] stall warnings.
+            if (provider.isWaitingAsync()) {
+                stableIdleTicks = 0;
+                return;
+            }
 
             // 2. When PlayerControl is unlocked, NOT in a Guard step, IdleStateCoordinator has no active
             //    busyObjects OR pending onNextIdle handlers, RuleProcessing has no pending actions/handlers/costs,

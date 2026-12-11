@@ -54,6 +54,12 @@ public final class AiPhaseStrategy {
     private int mainPhaseActionsThisTurn = 0;
     private final Map<String, Integer> abilityUsesThisTurn = new HashMap<>();
 
+    /** Tracks failed ATTACK_SIGNI / PLAY_SIGNI clicks at the same ActionQueue order (prevents infinite loops). */
+    private int lastSigniAttackOrder = -1;
+    private final Map<Integer, Integer> signiAttackAttemptsAtOrder = new HashMap<>();
+    private int lastMainPlayOrder = -1;
+    private final Map<Integer, Integer> playSigniAttemptsAtOrder = new HashMap<>();
+
     public AiPhaseStrategy(AiDecisionProvider provider, AiDifficulty difficulty, AiOverlayResolver overlayResolver) {
         this.provider = provider;
         this.difficulty = difficulty != null ? difficulty : AiDifficulty.NORMAL;
@@ -121,6 +127,13 @@ public final class AiPhaseStrategy {
         legal.add(AiFreeAction.pass("end main phase"));
 
         // Safety cap to prevent infinite 0-cost loops
+        Game curMainGame = Game.getCurrentGame();
+        int curMainOrder = (curMainGame != null && curMainGame.getActionQueue() != null)
+                ? curMainGame.getActionQueue().getLastProcessedOrder() : -1;
+        if (curMainOrder != lastMainPlayOrder) {
+            lastMainPlayOrder = curMainOrder;
+            playSigniAttemptsAtOrder.clear();
+        }
         if (mainPhaseActionsThisTurn < 12) {
             GameField gf = UI.getTabGame().getFieldScene().getGameField();
             PlayerField own = gf.getBottomPlayerField();
@@ -142,6 +155,7 @@ public final class AiPhaseStrategy {
                     if (pr != PlayableResult.OK) continue;
 
                     if (ref.getType() == CardType.SIGNI) {
+                        if (playSigniAttemptsAtOrder.getOrDefault(ci.getId(), 0) >= 2) continue;
                         AiCardOption opt = AiStateSerializer.toCardOption(hIdx, c3d, ci);
                         playableSigniOpts.add(opt);
                         playableSigniCardMap.put(hIdx, c3d);
@@ -153,10 +167,13 @@ public final class AiPhaseStrategy {
                             double score = difficulty.useThreeLanePlanner
                                     ? AiMainPhasePlanner.scoreMainPhaseAbility(state, prof, false, difficulty)
                                     : (state.ownEnerTotal > AiBoardEvaluator.calculateEnerReserve(state, difficulty) ? 28.0 : -10.0);
-                            if (score > 0.0) {
+                            boolean allowOption = score > 0.0 || (provider.isLlmHybridMode() && score > -45.0);
+                            if (allowOption) {
+                                String snippet = AiAbilityClassifier.cleanCardTextForPrompt(
+                                        spellAb != null ? AiAbilityClassifier.extractRawDescription(spellAb) : ref.getDescription(), 110);
                                 legal.add(new AiFreeAction(FreeActionKind.CAST_SPELL,
                                         AiAbilityClassifier.describeCompact(ref.getName(), prof),
-                                        c3d, ci, null, null, score));
+                                        c3d, ci, null, null, score, snippet));
                             }
                         }
                     }
@@ -186,9 +203,11 @@ public final class AiPhaseStrategy {
                             }
                         }
                         if (score > 0.0) {
+                            String snippet = (opt.hasEnterAbility || opt.hasOnAttackAbility || opt.hasActionAbility)
+                                    ? AiAbilityClassifier.cleanCardTextForPrompt(opt.abilitySummary, 95) : "";
                             legal.add(new AiFreeAction(FreeActionKind.PLAY_SIGNI,
                                     ref.getName() + " -> " + lane.name(),
-                                    c3d, ci, null, lane, score));
+                                    c3d, ci, null, lane, score, snippet));
                         }
                     }
                 }
@@ -204,10 +223,14 @@ public final class AiPhaseStrategy {
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 2) continue;
                     AbilityProfile prof = AiAbilityClassifier.classify(ab);
                     double score = scoreLrigDeckAbility(state, ab, false);
-                    if (score > 0.0) {
+                    // Never pass through deliberately held/penalized finite LRIG Deck ARTS (e.g. Lv1 patience or Ener reserve);
+                    // only allow pass-through for unclassified non-ARTS LRIG Deck pieces/keys.
+                    boolean allowOption = score > 0.0 || (!prof.isArts && provider.isLlmHybridMode() && score > -20.0);
+                    if (allowOption) {
                         String compact = AiAbilityClassifier.describeCompact(resolveAbilityCardName(ab), prof);
+                        String snippet = AiAbilityClassifier.cleanCardTextForPrompt(prof.activeDescription, 110);
                         legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                                compact + " @" + i, null, null, ab, null, score));
+                                compact + " @" + i, null, null, ab, null, score, snippet));
                     }
                 }
             }
@@ -223,6 +246,9 @@ public final class AiPhaseStrategy {
         }
 
         AiFreeAction chosen = provider.chooseFreeAction(state, legal);
+        if (chosen != null && chosen.kind == FreeActionKind.PLAY_SIGNI && chosen.cardIndex != null) {
+            playSigniAttemptsAtOrder.merge(chosen.cardIndex.getId(), 1, Integer::sum);
+        }
         return executeFreeAction(state, chosen, pc, UseTiming.MAIN);
     }
 
@@ -247,11 +273,12 @@ public final class AiPhaseStrategy {
             } else {
                 score = (state.ownEnerTotal > reserve) ? 24.0 : 12.0;
             }
-            if (score <= 0.0) continue;
+            if (score <= 0.0 && !(provider.isLlmHybridMode() && score > -45.0)) continue;
             String name = ci.getCardReference() != null ? ci.getCardReference().getName() : ("Card#" + ci.getId());
             String compact = AiAbilityClassifier.describeCompact(name, prof);
+            String snippet = AiAbilityClassifier.cleanCardTextForPrompt(prof.activeDescription, 110);
             legal.add(new AiFreeAction(FreeActionKind.ACTIVATE_FIELD_ABILITY,
-                    compact + " @" + i, c3d, ci, ab, null, score));
+                    compact + " @" + i, c3d, ci, ab, null, score, snippet));
         }
     }
 
@@ -283,11 +310,13 @@ public final class AiPhaseStrategy {
                     String key = "LRIG_ATK:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 1) continue;
                     AbilityProfile prof = AiAbilityClassifier.classify(ab);
-                    double score = AiMainPhasePlanner.scoreAttackPreAbility(state, prof, difficulty);
+                    String cardName = resolveAbilityCardName(ab);
+                    double score = AiMainPhasePlanner.scoreAttackPreAbility(state, prof, cardName, difficulty);
                     if (score > 0.0) {
-                        String compact = AiAbilityClassifier.describeCompact(resolveAbilityCardName(ab), prof);
+                        String compact = AiAbilityClassifier.describeCompact(cardName, prof);
+                        String snippet = AiAbilityClassifier.cleanCardTextForPrompt(prof.activeDescription, 110);
                         legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                                compact + " @" + i, null, null, ab, null, score));
+                                compact + " @" + i, null, null, ab, null, score, snippet));
                     }
                 }
             }
@@ -314,8 +343,9 @@ public final class AiPhaseStrategy {
                     double score = AiMainPhasePlanner.scoreDefenseAbility(state, prof, difficulty);
                     if (score > 0.0) {
                         String compact = AiAbilityClassifier.describeCompact(resolveAbilityCardName(ab), prof);
+                        String snippet = AiAbilityClassifier.cleanCardTextForPrompt(prof.activeDescription, 110);
                         legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                                compact + " @" + i, null, null, ab, null, score));
+                                compact + " @" + i, null, null, ab, null, score, snippet));
                     }
                 }
             }
@@ -333,6 +363,14 @@ public final class AiPhaseStrategy {
         List<AiFreeAction> legal = new ArrayList<>();
         legal.add(AiFreeAction.pass("done SIGNI attacks"));
 
+        Game curGame = Game.getCurrentGame();
+        int curOrder = (curGame != null && curGame.getActionQueue() != null)
+                ? curGame.getActionQueue().getLastProcessedOrder() : -1;
+        if (curOrder != lastSigniAttackOrder) {
+            lastSigniAttackOrder = curOrder;
+            signiAttackAttemptsAtOrder.clear();
+        }
+
         GameField gf = UI.getTabGame().getFieldScene().getGameField();
         PlayerField own = gf.getBottomPlayerField();
         for (SIGNIZonePosition pos : SIGNIZonePosition.values()) {
@@ -342,6 +380,9 @@ public final class AiPhaseStrategy {
             CardIndex ci = c3d.getCardIndex();
             if (ci.getIndexedInstance() == null) continue;
             if (ci.getIndexedInstance().isState(CardStateFlag.DOWNED)) continue;
+            // If clicking this SIGNI already failed to initiate an attack at this exact ActionQueue order
+            // (e.g. blocked by CardRuleCheckType.CAN_ATTACK / Viola / zone lock), skip it so we never loop!
+            if (signiAttackAttemptsAtOrder.getOrDefault(ci.getId(), 0) >= 2) continue;
 
             LaneSnapshot ownLane = state.getOwnLane(pos);
             double score = (ownLane != null)
@@ -354,6 +395,9 @@ public final class AiPhaseStrategy {
         }
 
         AiFreeAction chosen = provider.chooseFreeAction(state, legal);
+        if (chosen != null && chosen.kind == FreeActionKind.ATTACK_SIGNI && chosen.cardIndex != null) {
+            signiAttackAttemptsAtOrder.merge(chosen.cardIndex.getId(), 1, Integer::sum);
+        }
         return executeFreeAction(state, chosen, pc, UseTiming.ATTACK);
     }
 

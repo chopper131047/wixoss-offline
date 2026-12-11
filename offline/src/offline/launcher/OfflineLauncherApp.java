@@ -22,6 +22,8 @@ import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
+import offline.ai.AiDeckAnalyzer;
+import offline.ai.AiDeckPlaybook;
 import offline.ai.LlmDecisionProvider;
 import offline.common.OfflineConfig;
 import offline.server.DeckFileLoader;
@@ -75,6 +77,7 @@ public final class OfflineLauncherApp extends Application {
     private ComboBox<String> llmModelCombo;
     private PasswordField llmApiKeyField;
     private Button llmTestBtn;
+    private Button llmAnalyzeBtn;
     private Label p1RoleLabel;
     private Label p2RoleLabel;
     private Label subHeaderLabel;
@@ -158,6 +161,8 @@ public final class OfflineLauncherApp extends Application {
         llmApiKeyField.setPrefWidth(175);
         llmTestBtn = styledSmallButton("Detect / Test");
         llmTestBtn.setOnAction(e -> testLlmConnection());
+        llmAnalyzeBtn = styledSmallButton("Analyze AI Deck");
+        llmAnalyzeBtn.setOnAction(e -> analyzeAiDecksManual());
 
         llmPresetCombo.setOnAction(e -> applyLlmPreset(llmPresetCombo.getValue()));
 
@@ -165,7 +170,7 @@ public final class OfflineLauncherApp extends Application {
         llmGrid.add(llmPresetCombo, 1, 0);
         llmGrid.add(styledLabel("Model:"), 2, 0);
         llmGrid.add(llmModelCombo, 3, 0);
-        llmGrid.add(llmTestBtn, 4, 0);
+        llmGrid.add(new HBox(6, llmTestBtn, llmAnalyzeBtn), 4, 0);
         llmGrid.add(styledLabel("Endpoint:"), 0, 1);
         llmGrid.add(llmEndpointField, 1, 1, 2, 1);
         llmGrid.add(llmApiKeyField, 3, 1, 2, 1);
@@ -356,8 +361,15 @@ public final class OfflineLauncherApp extends Application {
             DeckFileLoader.ParsedDeck d = DeckFileLoader.loadDeck(p);
             String center = d.lrigDeck.isEmpty() ? "?" : d.lrigDeck.get(0);
             String assist = d.hasAssistLRIG ? " + 2 Assist LRIGs" : "";
+            String pbTag = "";
+            AiDeckPlaybook cached = AiDeckAnalyzer.getCachedLlmPlaybookForDeckFile(p);
+            if (cached != null) {
+                pbTag = " | Playbook: " + cached.toShortStatusSummary();
+            } else if (isLlmHybridSelected() && (isVsAiMode() || isAiVsAiMode())) {
+                pbTag = " | Playbook: Auto-analyze on Start";
+            }
             label.setText("Main: " + d.mainDeck.size() + " | LRIG: " + d.lrigDeck.size()
-                    + " (Center: " + center + assist + ")");
+                    + " (Center: " + center + assist + ")" + pbTag);
             label.setStyle("-fx-text-fill: #8b949e; -fx-font-size: 11px;");
         } catch (Exception ex) {
             label.setText("Invalid deck: " + ex.getMessage());
@@ -382,6 +394,103 @@ public final class OfflineLauncherApp extends Application {
         stopActiveMatch();
         saveConfig();
 
+        boolean vsAi = isVsAiMode();
+        boolean aiVsAi = isAiVsAiMode();
+        boolean useLlm = isLlmHybridSelected();
+        if (useLlm && (vsAi || aiVsAi)) {
+            List<Path> toAnalyze = new ArrayList<>();
+            if (aiVsAi && AiDeckAnalyzer.getCachedLlmPlaybookForDeckFile(d1) == null) {
+                toAnalyze.add(d1);
+            }
+            if ((vsAi || aiVsAi) && !toAnalyze.contains(d2) && AiDeckAnalyzer.getCachedLlmPlaybookForDeckFile(d2) == null) {
+                toAnalyze.add(d2);
+            }
+            if (!toAnalyze.isEmpty()) {
+                final String endpoint = llmEndpointField.getText().trim();
+                final String model = getSelectedLlmModel();
+                final String apiKey = llmApiKeyField.getText().trim();
+                startButton.setDisable(true);
+                llmAnalyzeBtn.setDisable(true);
+                statusLabel.setStyle("-fx-text-fill: #79c0ff; -fx-font-size: 12px;");
+                statusLabel.setText("Analyzing " + toAnalyze.size() + " AI deck(s) with " + model
+                        + " before starting match (first time only, cached afterward)...");
+
+                Thread t = new Thread(() -> {
+                    for (Path deckPath : toAnalyze) {
+                        AiDeckAnalyzer.loadOrSynthesizeBlocking(
+                                deckPath, endpoint, model, apiKey, OfflineConfig.DEFAULT_LLM_ANALYSIS_TIMEOUT_MS, false);
+                    }
+                    Platform.runLater(() -> {
+                        startButton.setDisable(false);
+                        llmAnalyzeBtn.setDisable(false);
+                        updateDeckSummary(p1DeckCombo.getValue(), p1SummaryLabel);
+                        updateDeckSummary(p2DeckCombo.getValue(), p2SummaryLabel);
+                        launchMatchNow(d1, d2);
+                    });
+                }, "OfflineLauncher-PreGameAnalyze");
+                t.setDaemon(true);
+                t.start();
+                return;
+            }
+        }
+
+        launchMatchNow(d1, d2);
+    }
+
+    private void analyzeAiDecksManual() {
+        if (!cardsReady) return;
+        List<Path> targets = new ArrayList<>();
+        String d1Str = p1DeckCombo.getValue();
+        String d2Str = p2DeckCombo.getValue();
+        if (isAiVsAiMode() && d1Str != null && !d1Str.trim().isEmpty()) {
+            Path p1 = Path.of(d1Str.trim());
+            if (Files.exists(p1)) targets.add(p1);
+        }
+        if (d2Str != null && !d2Str.trim().isEmpty()) {
+            Path p2 = Path.of(d2Str.trim());
+            if (Files.exists(p2) && !targets.contains(p2)) targets.add(p2);
+        }
+        if (targets.isEmpty()) {
+            showError("Please select a valid AI deck first.");
+            return;
+        }
+        final String endpoint = llmEndpointField.getText().trim();
+        final String model = getSelectedLlmModel();
+        final String apiKey = llmApiKeyField.getText().trim();
+        llmAnalyzeBtn.setDisable(true);
+        startButton.setDisable(true);
+        statusLabel.setStyle("-fx-text-fill: #79c0ff; -fx-font-size: 12px;");
+        statusLabel.setText("Analyzing AI deck with " + model + "...");
+
+        Thread t = new Thread(() -> {
+            List<String> summaries = new ArrayList<>();
+            boolean anyLlm = false;
+            for (Path deckPath : targets) {
+                AiDeckPlaybook pb = AiDeckAnalyzer.loadOrSynthesizeBlocking(
+                        deckPath, endpoint, model, apiKey, OfflineConfig.DEFAULT_LLM_ANALYSIS_TIMEOUT_MS, true);
+                if (pb != null) {
+                    if (pb.source == AiDeckPlaybook.PlaybookSource.LLM_SYNTHESIZED) anyLlm = true;
+                    summaries.add(deckPath.getFileName() + ": " + pb.toShortStatusSummary());
+                }
+            }
+            final boolean okLlm = anyLlm;
+            final String msg = summaries.isEmpty()
+                    ? "Deck analysis failed."
+                    : ((okLlm ? "Playbook Ready (Cached) — " : "Static Playbook (LLM offline) — ") + String.join(" | ", summaries));
+            Platform.runLater(() -> {
+                llmAnalyzeBtn.setDisable(false);
+                startButton.setDisable(false);
+                updateDeckSummary(p1DeckCombo.getValue(), p1SummaryLabel);
+                updateDeckSummary(p2DeckCombo.getValue(), p2SummaryLabel);
+                statusLabel.setStyle((okLlm ? "-fx-text-fill: #3fb950;" : "-fx-text-fill: #d29922;") + " -fx-font-size: 12px;");
+                statusLabel.setText(msg);
+            });
+        }, "OfflineLauncher-ManualAnalyze");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void launchMatchNow(Path d1, Path d2) {
         try {
             Files.createDirectories(Path.of("offline", "logs"));
             // Start portOffset at 1 (never 0, because Open!batoru treats portOffset==0 as replay in Game.isActiveGame())
@@ -622,6 +731,10 @@ public final class OfflineLauncherApp extends Application {
         sideBySideCheck.setDisable(usesAi && hideAiWindowCheck.isSelected());
         llmGrid.setVisible(showLlm);
         llmGrid.setManaged(showLlm);
+        if (cardsReady) {
+            updateDeckSummary(p1DeckCombo.getValue(), p1SummaryLabel);
+            updateDeckSummary(p2DeckCombo.getValue(), p2SummaryLabel);
+        }
 
         if (aiVsAi) {
             p1RoleLabel.setText("AI 1 (HOST - ซ้าย):");

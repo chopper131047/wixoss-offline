@@ -104,9 +104,11 @@ public final class AiStateSerializer {
 
     private static PendingAttachTarget pendingAttachTarget = null;
 
-    // Fair Deck Blueprint (loaded once per match from own decklist file — NEVER reads hidden main deck order!)
+    // Fair Deck Blueprint & Active Deck Playbook (loaded once per match from own decklist file — NEVER reads hidden main deck order!)
     private static volatile boolean deckBlueprintAttempted = false;
     private static volatile String cachedDeckBlueprintSummary = "";
+    private static volatile boolean deckPlaybookAttempted = false;
+    private static volatile AiDeckPlaybook activeDeckPlaybook = null;
 
     public static final class LrigDeckArtsInfo {
         public final String name;
@@ -127,6 +129,48 @@ public final class AiStateSerializer {
     public static synchronized void resetDeckBlueprintCache() {
         deckBlueprintAttempted = false;
         cachedDeckBlueprintSummary = "";
+        deckPlaybookAttempted = false;
+        activeDeckPlaybook = null;
+    }
+
+    public static synchronized void setActiveDeckPlaybook(AiDeckPlaybook playbook) {
+        activeDeckPlaybook = playbook;
+        deckPlaybookAttempted = true;
+    }
+
+    public static AiDeckPlaybook getActiveDeckPlaybook() {
+        if (!deckPlaybookAttempted) {
+            synchronized (AiStateSerializer.class) {
+                if (!deckPlaybookAttempted) {
+                    deckPlaybookAttempted = true;
+                    activeDeckPlaybook = loadPlaybookFromConfigFast();
+                }
+            }
+        }
+        return activeDeckPlaybook;
+    }
+
+    private static AiDeckPlaybook loadPlaybookFromConfigFast() {
+        try {
+            String pathStr = OfflineConfig.getAiDeckPath();
+            if (pathStr == null || pathStr.isEmpty()) return null;
+            Path p = Path.of(pathStr);
+            if (!Files.exists(p)) return null;
+            DeckFileLoader.ParsedDeck parsed = DeckFileLoader.loadDeck(p);
+            if (parsed == null) return null;
+            AiDeckPlaybook staticPb = AiDeckAnalyzer.analyzeStatic(parsed.mainDeck, parsed.lrigDeck);
+            AiDeckPlaybook cached = AiDeckAnalyzer.loadCachedPlaybook(staticPb.deckHash);
+            if (cached != null) {
+                AiDeckPlaybook merged = (cached.source == AiDeckPlaybook.PlaybookSource.LLM_SYNTHESIZED)
+                        ? staticPb.mergeWithLlm(cached) : cached;
+                System.out.println("[AI-PLAYBOOK] Loaded cached playbook (" + merged.deckHash + "): " + merged.toShortStatusSummary());
+                return merged;
+            }
+            System.out.println("[AI-PLAYBOOK] Built instant static playbook (" + staticPb.deckHash + "): " + staticPb.toShortStatusSummary());
+            return staticPb;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public static String getDeckBlueprintSummary() {
@@ -422,6 +466,7 @@ public final class AiStateSerializer {
         public final int cheapestDefenseArtsCost;
         public final String deckBlueprintSummary;
         public final boolean ownLrigDamageProtected;
+        public final AiDeckPlaybook deckPlaybook;
 
         public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
                                int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
@@ -534,6 +579,36 @@ public final class AiStateSerializer {
                                List<LrigDeckArtsInfo> ownLrigDeckArts,
                                int ownDefenseArtsRemaining, int cheapestDefenseArtsCost,
                                String deckBlueprintSummary, boolean ownLrigDamageProtected) {
+            this(turnCount, phase, ownTurn, guardStep,
+                    ownLrigLevel, ownLrigLimit, ownSigniLimitUsed, ownLrigColor, ownLrigDowned,
+                    ownLifeCloth, oppLifeCloth, ownHandCount, oppHandCount,
+                    ownDeckCount, oppDeckCount, ownEnerTotal, oppEnerTotal,
+                    ownEnerByColor, ownLanes, oppLanes,
+                    ownServantsInHand, ownTrashCount, oppTrashCount, oppLrigLevel, oppLrigDowned,
+                    nextGrowEnerCost, nextGrowColorNeeds, ownRecollectCount, ownHandCards,
+                    activeDamageBlocksThisTurn, defenseArtsUsedThisTurn,
+                    ownLrigDeckArts, ownDefenseArtsRemaining, cheapestDefenseArtsCost,
+                    deckBlueprintSummary, ownLrigDamageProtected, null);
+        }
+
+        public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
+                               int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
+                               String ownLrigColor, boolean ownLrigDowned,
+                               int ownLifeCloth, int oppLifeCloth,
+                               int ownHandCount, int oppHandCount,
+                               int ownDeckCount, int oppDeckCount,
+                               int ownEnerTotal, int oppEnerTotal,
+                               Map<CardColor, Integer> ownEnerByColor,
+                               List<LaneSnapshot> ownLanes, List<LaneSnapshot> oppLanes,
+                               int ownServantsInHand, int ownTrashCount, int oppTrashCount,
+                               int oppLrigLevel, boolean oppLrigDowned,
+                               int nextGrowEnerCost, Map<CardColor, Integer> nextGrowColorNeeds,
+                               int ownRecollectCount, List<AiCardOption> ownHandCards,
+                               int activeDamageBlocksThisTurn, int defenseArtsUsedThisTurn,
+                               List<LrigDeckArtsInfo> ownLrigDeckArts,
+                               int ownDefenseArtsRemaining, int cheapestDefenseArtsCost,
+                               String deckBlueprintSummary, boolean ownLrigDamageProtected,
+                               AiDeckPlaybook deckPlaybook) {
             this.turnCount = turnCount;
             this.phase = phase;
             this.ownTurn = ownTurn;
@@ -570,6 +645,7 @@ public final class AiStateSerializer {
             this.cheapestDefenseArtsCost = Math.max(0, cheapestDefenseArtsCost);
             this.deckBlueprintSummary = deckBlueprintSummary != null ? deckBlueprintSummary : "";
             this.ownLrigDamageProtected = ownLrigDamageProtected;
+            this.deckPlaybook = deckPlaybook;
         }
 
         public LaneSnapshot getOwnLane(SIGNIZonePosition pos) {
@@ -809,7 +885,8 @@ public final class AiStateSerializer {
                     Card ref = ci.getCardReference();
                     if (ref == null) continue;
                     CardType ct = ref.getType();
-                    if (ct != CardType.ARTS && ct != CardType.PIECE && ct != CardType.LRIG_ASSIST) continue;
+                    if (ct != CardType.ARTS && ct != CardType.PIECE && ct != CardType.LRIG_ASSIST
+                            && ct != CardType.KEY && ct != CardType.RESONA) continue;
 
                     Ability primaryAb = null;
                     if (ci.getIndexedInstance() != null && ci.getIndexedInstance().getAbilityList() != null) {
@@ -850,7 +927,8 @@ public final class AiStateSerializer {
                     ownServants, ownTrash, oppTrash, oppLrigLv, oppLrigDown,
                     nextGrowCost, nextGrowColors, ownRecollect, handCards,
                     activeDamageBlocksThisTurn, defenseArtsUsedThisTurn,
-                    lrigDeckArts, defArtsRem, minDefCost, getDeckBlueprintSummary(), lrigProtected);
+                    lrigDeckArts, defArtsRem, minDefCost, getDeckBlueprintSummary(), lrigProtected,
+                    getActiveDeckPlaybook());
         } catch (Exception e) {
             return emptySnapshot();
         }

@@ -361,6 +361,30 @@ public final class OfflineHooks {
             } catch (Exception ignored) {}
         }
 
+        // 1b. Track ActionAddToLifeCloth (deck -> Life Cloth heal without RQ or known cid!)
+        if ("ActionAddToLifeCloth".equals(simple)) {
+            try {
+                CardIndex ci = extractCardIndex(action);
+                Field fNum = action.getClass().getDeclaredField("numToAdd");
+                fNum.setAccessible(true);
+                int numToAdd = fNum.getInt(action);
+                if (ci == null && numToAdd > 0) {
+                    Field fRole = action.getClass().getDeclaredField("rolePlayer");
+                    fRole.setAccessible(true);
+                    GamePlayerRole r = (GamePlayerRole) fRole.get(action);
+                    Field fPos = action.getClass().getDeclaredField("position");
+                    fPos.setAccessible(true);
+                    Object pos = fPos.get(action);
+                    if (r != null) {
+                        int actual = clampToZoneSize(numToAdd, r, CardLocation.DECK_MAIN);
+                        if (actual > 0) {
+                            sendMeta("ADD_LC|" + orderId + "|" + r.getId() + "|" + actual + "|" + (pos != null ? pos.toString() : "TOP"));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
         ConcurrentLinkedDeque<String> q = PENDING_ABILITY_META.get();
         if (!q.isEmpty()) {
             if (isMetaConsumerAction(simple)) {
@@ -396,18 +420,23 @@ public final class OfflineHooks {
             }
         }
 
-        // 3. Hidden-zone known-card sync: when one side (e.g. HOST moving remaining LOOKED cards to ENER)
-        //    queues an action with a known CardIndex from a hidden zone (O/H/DL/LC/D), HOST will NOT call
-        //    requestData(), whereas GUEST (holding dummy id=0) WILL call requestData()!
-        //    Sending CARD_HINT lets GameSession immediately resolve GUEST's RQ with the exact card id!
-        //    IMPORTANT: Never emit CARD_HINT for ActionManual* / ActionEffectManual* (e.g. ActionManualGrow
-        //    holds cardIndexNextLRIG in DL, which would prematurely resolve opponent's ActionGrow without paid Ener!).
-        if (orderId > 0 && !simple.startsWith("ActionManual") && !simple.startsWith("ActionEffectManual")) {
+        // 3. Hidden-zone known-card sync: when one side queues an action with a known CardIndex from a
+        //    hidden/private zone (O/H/DL/LC/D, or face-down under LRIG/SIGNI: L/LL/LR/SL/SC/SR), that side
+        //    will NOT call requestData(), whereas the opponent (holding dummy id=0) WILL call requestData()!
+        //    Sending CARD_HINT lets GameSession immediately resolve the opponent's RQ with the exact card id!
+        //    IMPORTANT: Never emit CARD_HINT for ActionManual* / ActionEffectManual* / ActionGrow
+        //    (ActionManualGrow holds cardIndexNextLRIG in DL, which would prematurely resolve opponent's ActionGrow without paid Ener!).
+        if (orderId > 0 && !simple.startsWith("ActionManual") && !simple.startsWith("ActionEffectManual")
+                && !"ActionGrow".equals(simple)) {
             CardIndex ci = extractCardIndex(action);
             if (ci != null && ci.getId() != 0) {
                 String loc = locStr(ci.getLocation());
-                if ("O".equals(loc) || "H".equals(loc) || "DL".equals(loc) || "LC".equals(loc) || "D".equals(loc)) {
-                    sendMeta("CARD_HINT|" + orderId + "|" + ci.getId() + "|" + loc + "|" + roleIdStr(ci.getCurrentOwnerSafe()));
+                if ("O".equals(loc) || "H".equals(loc) || "DL".equals(loc) || "LC".equals(loc) || "D".equals(loc)
+                        || "L".equals(loc) || "LL".equals(loc) || "LR".equals(loc)
+                        || "SL".equals(loc) || "SC".equals(loc) || "SR".equals(loc)) {
+                    String img = ci.getImageSet();
+                    sendMeta("CARD_HINT|" + orderId + "|" + ci.getId() + "|" + loc + "|" + roleIdStr(ci.getCurrentOwnerSafe())
+                            + (img != null && !img.isEmpty() ? ("|" + img) : ""));
                 }
             }
         }
@@ -610,8 +639,10 @@ public final class OfflineHooks {
         if (id == 0) return;
         CardLocation oldLoc = ci.getLocation();
         if (oldLoc == newLoc) return;
-        // Only send when location actually changes for a known card id
-        sendMeta("MOVE|" + id + "|" + locStr(oldLoc) + "|" + locStr(newLoc));
+        // Only send when location actually changes for a known card id (include imageSet for crafted/token cards!)
+        String img = ci.getImageSet();
+        sendMeta("MOVE|" + id + "|" + locStr(oldLoc) + "|" + locStr(newLoc)
+                + (img != null && !img.isEmpty() ? ("|" + img) : ""));
     }
 
     private OfflineHooks() {}

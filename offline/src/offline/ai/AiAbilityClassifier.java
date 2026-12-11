@@ -73,6 +73,16 @@ public final class AiAbilityClassifier {
         public final boolean movesEnerToHand;
         public final boolean targetsThisSigniOnly;
         public final boolean isHandCycleLoot;
+        public final boolean oppDiscards;
+        public final boolean millsSelf;
+        public final boolean millsOpp;
+        public final boolean freezesOpp;
+        public final boolean crushesLife;
+        public final boolean gainsCoin;
+        public final boolean usesSpecialGimmick;
+        public final boolean isMainPhaseShield;
+        public final boolean isGameLongEmblem;
+        public final boolean hasOpponentTurnClause;
 
         public final double maxTargetPower; // >0 if explicit "power N or less"
         public final double minTargetPower; // >0 if explicit "power N or more"
@@ -94,6 +104,74 @@ public final class AiAbilityClassifier {
                 boolean recoversTrash, boolean addsLimitUpper,
                 boolean attachesAcce, boolean movesEnerToHand, boolean targetsThisSigniOnly,
                 boolean isHandCycleLoot,
+                double maxTargetPower, double minTargetPower,
+                double powerBuffDelta, double powerMinusDelta, double lancerPowerCap) {
+            this(rawDescription, activeDescription,
+                    enerCost, colorCosts, coinCost, discardCost, exceedCost,
+                    hasDownCost, hasTrashCost, isAssistGrow, isArts, isSpell,
+                    hasRecollect, recollectFulfilled, isRecollectOnly,
+                    drawsOrSearches, rampsEner, deploysSigni,
+                    removesOppSigni, disruptsOppLrig, buffsOwnSigni,
+                    grantsLancer, grantsAssassin, grantsDoubleCrush,
+                    blocksDamageOrAttack, healsOrAddsLife, burnsOppEner,
+                    recoversTrash, addsLimitUpper,
+                    attachesAcce, movesEnerToHand, targetsThisSigniOnly, isHandCycleLoot,
+                    false, false, false, false, false, false, false, false,
+                    maxTargetPower, minTargetPower, powerBuffDelta, powerMinusDelta, lancerPowerCap);
+        }
+
+        public AbilityProfile(
+                String rawDescription, String activeDescription,
+                int enerCost, Map<CardColor, Integer> colorCosts,
+                int coinCost, int discardCost, int exceedCost,
+                boolean hasDownCost, boolean hasTrashCost,
+                boolean isAssistGrow, boolean isArts, boolean isSpell,
+                boolean hasRecollect, boolean recollectFulfilled, boolean isRecollectOnly,
+                boolean drawsOrSearches, boolean rampsEner, boolean deploysSigni,
+                boolean removesOppSigni, boolean disruptsOppLrig, boolean buffsOwnSigni,
+                boolean grantsLancer, boolean grantsAssassin, boolean grantsDoubleCrush,
+                boolean blocksDamageOrAttack, boolean healsOrAddsLife, boolean burnsOppEner,
+                boolean recoversTrash, boolean addsLimitUpper,
+                boolean attachesAcce, boolean movesEnerToHand, boolean targetsThisSigniOnly,
+                boolean isHandCycleLoot,
+                boolean oppDiscards, boolean millsSelf, boolean millsOpp,
+                boolean freezesOpp, boolean crushesLife, boolean gainsCoin,
+                boolean usesSpecialGimmick, boolean isMainPhaseShield,
+                double maxTargetPower, double minTargetPower,
+                double powerBuffDelta, double powerMinusDelta, double lancerPowerCap) {
+            this(rawDescription, activeDescription,
+                    enerCost, colorCosts, coinCost, discardCost, exceedCost,
+                    hasDownCost, hasTrashCost, isAssistGrow, isArts, isSpell,
+                    hasRecollect, recollectFulfilled, isRecollectOnly,
+                    drawsOrSearches, rampsEner, deploysSigni,
+                    removesOppSigni, disruptsOppLrig, buffsOwnSigni,
+                    grantsLancer, grantsAssassin, grantsDoubleCrush,
+                    blocksDamageOrAttack, healsOrAddsLife, burnsOppEner,
+                    recoversTrash, addsLimitUpper,
+                    attachesAcce, movesEnerToHand, targetsThisSigniOnly, isHandCycleLoot,
+                    oppDiscards, millsSelf, millsOpp, freezesOpp, crushesLife, gainsCoin,
+                    usesSpecialGimmick, isMainPhaseShield, false, false,
+                    maxTargetPower, minTargetPower, powerBuffDelta, powerMinusDelta, lancerPowerCap);
+        }
+
+        public AbilityProfile(
+                String rawDescription, String activeDescription,
+                int enerCost, Map<CardColor, Integer> colorCosts,
+                int coinCost, int discardCost, int exceedCost,
+                boolean hasDownCost, boolean hasTrashCost,
+                boolean isAssistGrow, boolean isArts, boolean isSpell,
+                boolean hasRecollect, boolean recollectFulfilled, boolean isRecollectOnly,
+                boolean drawsOrSearches, boolean rampsEner, boolean deploysSigni,
+                boolean removesOppSigni, boolean disruptsOppLrig, boolean buffsOwnSigni,
+                boolean grantsLancer, boolean grantsAssassin, boolean grantsDoubleCrush,
+                boolean blocksDamageOrAttack, boolean healsOrAddsLife, boolean burnsOppEner,
+                boolean recoversTrash, boolean addsLimitUpper,
+                boolean attachesAcce, boolean movesEnerToHand, boolean targetsThisSigniOnly,
+                boolean isHandCycleLoot,
+                boolean oppDiscards, boolean millsSelf, boolean millsOpp,
+                boolean freezesOpp, boolean crushesLife, boolean gainsCoin,
+                boolean usesSpecialGimmick, boolean isMainPhaseShield,
+                boolean isGameLongEmblem, boolean hasOpponentTurnClause,
                 double maxTargetPower, double minTargetPower,
                 double powerBuffDelta, double powerMinusDelta, double lancerPowerCap) {
             this.rawDescription = rawDescription != null ? rawDescription : "";
@@ -129,6 +207,16 @@ public final class AiAbilityClassifier {
             this.movesEnerToHand = movesEnerToHand;
             this.targetsThisSigniOnly = targetsThisSigniOnly;
             this.isHandCycleLoot = isHandCycleLoot;
+            this.oppDiscards = oppDiscards;
+            this.millsSelf = millsSelf;
+            this.millsOpp = millsOpp;
+            this.freezesOpp = freezesOpp;
+            this.crushesLife = crushesLife;
+            this.gainsCoin = gainsCoin;
+            this.usesSpecialGimmick = usesSpecialGimmick;
+            this.isMainPhaseShield = isMainPhaseShield;
+            this.isGameLongEmblem = isGameLongEmblem;
+            this.hasOpponentTurnClause = hasOpponentTurnClause;
             this.maxTargetPower = maxTargetPower;
             this.minTargetPower = minTargetPower;
             this.powerBuffDelta = powerBuffDelta;
@@ -284,12 +372,38 @@ public final class AiAbilityClassifier {
         // NOTE: "can't attack" / "アタックできない" is strictly defensive (blocksDamageOrAttack),
         // NOT blocker removal! Classifying it as removesOppSigni caused defensive ARTS like
         // WX24-D2-08 Flaming Shield from Both Ends to fire during AI's OWN Attack-Pre!
+        boolean freezesOpp = t.contains("freeze") || t.contains("凍結") || t.contains("冻结");
         boolean removes = t.contains("banish") || t.contains("down it") || t.contains("down them")
-                || t.contains("freeze") || t.contains("power -") || t.contains("gets -")
+                || freezesOpp || t.contains("power -") || t.contains("gets -")
+                || t.contains("power becomes 0") || t.contains("パワーを0") || t.contains("パワーは0")
                 || t.contains("return it to") || t.contains("return them to")
-                || t.contains("into the trash")
-                || t.contains("バニッシュ") || t.contains("ダウン") || t.contains("凍結")
-                || t.contains("パワーを－") || t.contains("パワーを-");
+                || t.contains("on the bottom of their deck") || t.contains("on the top of their deck")
+                || t.contains("into their ener zone")
+                || ((t.contains("opponent's signi") || t.contains("opposing signi")) && t.contains("into the trash"))
+                || t.contains("バニッシュ") || t.contains("ダウン")
+                || t.contains("パワーを－") || t.contains("パワーを-")
+                || t.contains("デッキの一番下に置") || t.contains("手札に戻");
+
+        boolean oppDiscards = t.contains("opponent discards")
+                || (t.contains("your opponent") && t.contains("discards"))
+                || (t.contains("opponent") && t.contains("from their hand") && (t.contains("trash") || t.contains("discard")))
+                || (t.contains("対戦相手") && t.contains("手札") && t.contains("捨て"))
+                || (t.contains("对手") && t.contains("手牌") && t.contains("舍弃"));
+
+        boolean millsSelf = (t.contains("of your deck into the trash") || t.contains("from your deck into the trash")
+                || t.contains("あなたのデッキの上から") && t.contains("トラッシュ"));
+        boolean millsOpp = (t.contains("of their deck into the trash") || t.contains("opponent's deck into the trash")
+                || t.contains("対戦相手のデッキの上から") && t.contains("トラッシュ"));
+        boolean crushesLife = (t.contains("crush ") && t.contains("life cloth") && !t.contains("double crush") && !t.contains("triple crush"))
+                || (t.contains("ライフクロスを") && t.contains("クラッシュ"));
+        boolean gainsCoin = (t.contains("gain ") && t.contains("coin"))
+                || t.contains("コインを得る") || t.contains("获得硬币");
+        boolean usesSpecialGimmick = active.contains("#F") || t.contains("song fragment")
+                || t.contains("uses the ") || t.contains("ソングフラグメント")
+                || t.contains("virus") || t.contains("ウイルス")
+                || t.contains("charm") || t.contains("チャーム")
+                || t.contains("primal") || t.contains("プライマル")
+                || t.contains("copy ") || t.contains("コピー");
 
         boolean oppLrig = t.contains("opponent's lrig") || t.contains("opposing lrig")
                 || t.contains("lrig or signi") || t.contains("can't [[guard]]")
@@ -308,7 +422,27 @@ public final class AiAbilityClassifier {
                 || t.contains("aren't damaged") || t.contains("ダメージを受けない")
                 || t.contains("アタックを無効");
 
-        boolean heals = t.contains("life cloth") && (t.contains("put") || t.contains("add") || t.contains("recover") || t.contains("ライフクロス"));
+        boolean isMainPhaseShield = blocks && !isArts
+                && (t.contains("until the end of your opponent's next turn")
+                || t.contains("次の対戦相手のターン終了時まで")
+                || t.contains("直到下一个对手的回合结束")
+                || t.contains("primal") || t.contains("プライマル"));
+
+        // Permanent game-long Emblem ARTS (e.g. Blizzard Wing, Star Dust, Riding Through the Flames,
+        // One Form Divided into Many, Scissor Hands) — ALWAYS play FIRST as early as possible!
+        boolean isGameLongEmblem = t.contains("during this game, you gain")
+                || t.contains("for the rest of the game")
+                || t.contains("このゲームの間、あなたは")
+                || t.contains("这场游戏期间，你得到");
+
+        // Opponent-turn conditional ARTS (e.g. Saint Veil Mode 2: "If it is your opponent's turn...")
+        boolean hasOpponentTurnClause = t.contains("if it is your opponent's turn")
+                || t.contains("during your opponent's turn")
+                || t.contains("対戦相手のターンの場合")
+                || t.contains("对战对手的回合的场合");
+
+        boolean heals = t.contains("life cloth") && !crushesLife
+                && (t.contains("put") || t.contains("add") || t.contains("recover") || t.contains("ライフクロス"));
         boolean burnsEner = (t.contains("opponent") && t.contains("ener") && t.contains("trash"))
                 || t.contains("対戦相手のエナゾーン");
         boolean recoversTrash = t.contains("from your trash") || t.contains("トラッシュから");
@@ -328,6 +462,8 @@ public final class AiAbilityClassifier {
                 grantsLancer, grantsAssassin, grantsDoubleCrush,
                 blocks, heals, burnsEner, recoversTrash, limitUpper,
                 attachesAcce, movesEnerToHand, targetsThisSigniOnly, isHandCycleLoot,
+                oppDiscards, millsSelf, millsOpp, freezesOpp, crushesLife, gainsCoin,
+                usesSpecialGimmick, isMainPhaseShield, isGameLongEmblem, hasOpponentTurnClause,
                 maxPwr, minPwr, plusDelta, minusDelta, lancerCap);
     }
 
@@ -439,17 +575,24 @@ public final class AiAbilityClassifier {
         if (p.hasDownCost) cost.append("+Down");
 
         List<String> tags = new ArrayList<>();
-        if (p.blocksDamageOrAttack) tags.add("BlockDmg");
+        if (p.isGameLongEmblem) tags.add("Emblem");
+        if (p.blocksDamageOrAttack) tags.add(p.isMainPhaseShield ? "Shield" : "BlockDmg");
+        if (p.crushesLife) tags.add("CrushLife");
+        if (p.oppDiscards) tags.add("OppDisc");
+        if (p.freezesOpp) tags.add("Freeze");
         if (p.removesOppSigni) {
             if (p.maxTargetPower > 0) tags.add("Rem<=" + (int) p.maxTargetPower);
             else if (p.minTargetPower > 0) tags.add("Rem>=" + (int) p.minTargetPower);
             else tags.add("Rem");
         }
         if (p.drawsOrSearches) tags.add("Draw");
+        if (p.millsSelf) tags.add("SelfMill");
+        if (p.millsOpp) tags.add("OppMill");
         if (p.isHandCycleLoot) tags.add("Cycle");
         if (p.addsLimitUpper) tags.add("LimitUp");
         if (p.deploysSigni) tags.add("Deploy");
         if (p.rampsEner) tags.add("Ener+");
+        if (p.gainsCoin) tags.add("Coin+");
         if (p.movesEnerToHand && !p.drawsOrSearches) tags.add("Ener->Hand");
         if (p.attachesAcce) tags.add("Acce");
         if (p.recoversTrash) tags.add("Recover");
@@ -462,10 +605,50 @@ public final class AiAbilityClassifier {
         if (p.disruptsOppLrig) tags.add("StopLRIG");
         if (p.healsOrAddsLife) tags.add("Heal");
         if (p.burnsOppEner) tags.add("BurnE");
+        if (p.usesSpecialGimmick && tags.isEmpty()) tags.add("Special");
         if (p.hasRecollect && !p.recollectFulfilled) tags.add("Recollect!");
 
         String eff = tags.isEmpty() ? "Effect" : String.join("+", tags.subList(0, Math.min(3, tags.size())));
         return name + " [" + kind + ", " + cost + ": " + eff + "]";
+    }
+
+    /**
+     * Strips Open!batoru markup tokens (@A, @E, @[...], %B, $T1, &E4, [[...]]) into clean,
+     * compact plain English suitable for bounded LLM prompts.
+     */
+    public static String cleanCardTextForPrompt(String rawOrClean, int maxLen) {
+        if (rawOrClean == null || rawOrClean.trim().isEmpty() || maxLen <= 0) return "";
+        String s = rawOrClean
+                .replace("@A", "[Act]")
+                .replace("@E", "[Enter]")
+                .replace("@U", "[Auto]")
+                .replace("@C", "[Const]")
+                .replace("@B", "[LB]")
+                .replace("@>", " ")
+                .replace("@@", " ")
+                .replace("@0", " ")
+                .replace("@[", "")
+                .replace("]@", "")
+                .replace("@|", "")
+                .replace("|@", "")
+                .replace("[[", "")
+                .replace("]]", "")
+                .replace("<<", "<")
+                .replace(">>", ">")
+                .replace("$T1", "(1/turn)")
+                .replace("$T2", "(2/turn)")
+                .replace("$G1", "(1/game)")
+                .replace("#D", "[Down]")
+                .replace("#C", "[Coin]")
+                .replace("#F", "[SongFrag]")
+                .replace("&E", "Recollect ");
+        s = s.replaceAll("%([WRBGKX])0", "0$1");
+        s = s.replaceAll("%([WRBGKX])", "[$1]");
+        s = s.replaceAll("\\s+", " ").trim();
+        if (s.length() > maxLen) {
+            return s.substring(0, Math.max(0, maxLen - 3)).trim() + "...";
+        }
+        return s;
     }
 
     /**

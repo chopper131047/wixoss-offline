@@ -33,7 +33,7 @@ public final class GameSession {
     ));
 
     private static final Set<String> MANUAL_CHOICE_TOKENS = new HashSet<>(Arrays.asList(
-            "SELC", "SELZ", "SELA", "PLCH", "PAY", "EXCEED", "SEARCH"
+            "SELC", "SELCH", "SELZ", "SELA", "PLCH", "PAY", "EXCEED", "SEARCH"
     ));
 
     private final int gamePort;
@@ -64,6 +64,7 @@ public final class GameSession {
     private final Map<Integer, Integer> growNextLrigIds = new ConcurrentHashMap<>();
     private final Map<Integer, CardHintMeta> cardHintMetas = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> refreshOrderToRole = new ConcurrentHashMap<>();
+    private final Set<Integer> appliedAddLcOrders = Collections.synchronizedSet(new HashSet<>());
 
     /** Pending Order 1 (ActionOpenLRIG) RQ waiting for both players to connect. */
     private final Set<Integer> waitingOpenLrigRoles = Collections.synchronizedSet(new HashSet<>());
@@ -341,18 +342,30 @@ public final class GameSession {
                 System.out.println("[GameSession] Refresh at order=" + orderId + " for role=" + refreshRole
                         + " (restored " + moved + " cards from Trash to Main Deck)");
             }
+        } else if ("ADD_LC".equals(kind) && pp.argCount() >= 6) {
+            int orderId = parseIntSafe(pp.arg(2), -1);
+            int targetRole = parseIntSafe(pp.arg(3), -1);
+            int count = parseIntSafe(pp.arg(4), 0);
+            boolean fromTop = !"BOTTOM".equalsIgnoreCase(pp.arg(5));
+            if (orderId > 0 && targetRole >= 0 && count > 0 && appliedAddLcOrders.add(orderId)) {
+                state.addDeckCardsToLifeCloth(targetRole, count, fromTop);
+            }
         } else if ("CARD_HINT".equals(kind) && pp.argCount() >= 6) {
             int orderId = parseIntSafe(pp.arg(2), -1);
             int cid = parseIntSafe(pp.arg(3), 0);
             String loc = pp.arg(4);
             int owner = parseIntSafe(pp.arg(5), -1);
+            String img = pp.argCount() >= 7 ? pp.arg(6) : null;
             if (orderId > 0 && cid != 0) {
+                if (img != null && !img.isEmpty()) {
+                    state.registerKnownCardIfMissing(cid, owner, img, loc);
+                }
                 cardHintMetas.putIfAbsent(orderId, new CardHintMeta(cid, loc, owner));
                 // If opponent already sent RQ for this orderId (e.g. ActionPutInEner from LOOKED), resolve immediately!
                 // NEVER resolve paired manual choice actions (e.g. ActionGrow, ActionEnerPay) via CARD_HINT —
                 // they MUST wait for the chooser's explicit choice packet (PAY/SELC/etc.) so paid costs are included.
                 WaitingRq waiting = waitingOpponentRqs.get(orderId);
-                if (waiting != null && !isPairedChoiceAction(waiting.actionName)) {
+                if (waiting != null && canResolveViaCardHint(waiting.actionName)) {
                     waitingOpponentRqs.remove(orderId);
                     ActionMeta meta = actionMetas.get(orderId);
                     ResolvedSharedResult resolved = resolveAuthoritativeAction(orderId, waiting.actionName, waiting.requesterRole, meta);
@@ -370,11 +383,12 @@ public final class GameSession {
             int cid = parseIntSafe(pp.arg(2), 0);
             String oldLoc = pp.arg(3);
             String newLoc = pp.arg(4);
+            String img = pp.argCount() >= 6 ? pp.arg(5) : null;
             // Sync authoritative zone list when card owner (or HOST) reports zone change
             if (cid != 0) {
                 int cardOwner = (cid > 0) ? AuthoritativeGameState.ROLE_HOST : AuthoritativeGameState.ROLE_GUEST;
                 if (senderRole == cardOwner || senderRole == AuthoritativeGameState.ROLE_HOST) {
-                    state.syncCardLocation(cid, oldLoc, newLoc);
+                    state.syncCardLocation(cid, oldLoc, newLoc, img);
                 }
             }
         }
@@ -526,7 +540,8 @@ public final class GameSession {
         if (isPairedChoiceAction(actionName)) {
             ActionMeta meta = actionMetas.get(orderId);
             boolean hasDeckHint = (meta != null && meta.hint != null);
-            if (!hasDeckHint && !isUnpairedDeckAction(actionName, meta)) {
+            boolean hasAllowedCardHint = canResolveViaCardHint(actionName) && cardHintMetas.containsKey(orderId);
+            if (!hasDeckHint && !hasAllowedCardHint && !isUnpairedDeckAction(actionName, meta)) {
                 WaitingRq prevWait = waitingOpponentRqs.get(orderId);
                 // Special case: Turn 1 automatic 0-cost Grow -> BOTH turn player and opponent send RQ for ActionGrow!
                 if ("ActionGrow".equals(actionName) && prevWait != null && prevWait.requesterRole != role) {
@@ -576,6 +591,10 @@ public final class GameSession {
         System.out.println("[GameSession] Auto Lv0->Lv1 Grow at order=" + orderId + " for role=" + turnRole + ": " + oppTok);
         sendCached(turnRole, "RQX", orderId, Arrays.asList(String.valueOf(orderId), ownTok));
         sendCached(oppRole, "RQX", orderId, Arrays.asList(String.valueOf(orderId), oppTok));
+    }
+
+    private boolean canResolveViaCardHint(String actionName) {
+        return !isPairedChoiceAction(actionName) || "ActionDiscard".equals(actionName);
     }
 
     private boolean isPairedChoiceAction(String actionName) {
@@ -759,8 +778,9 @@ public final class GameSession {
             }
         }
 
-        // 7. Hidden-zone CARD_HINT reported by the player who knew the card id (e.g. moving unrevealed LOOKED cards to ENER/TRASH/HAND)
-        if (!isPairedChoiceAction(actionName)) {
+        // 7. Hidden-zone CARD_HINT reported by the player who knew the card id (e.g. moving unrevealed LOOKED cards,
+        //    under-LRIG ActionReveal, or post-SELCH ActionDiscard!)
+        if (canResolveViaCardHint(actionName)) {
             CardHintMeta cardHint = cardHintMetas.get(orderId);
             if (cardHint != null && cardHint.cid != 0) {
                 AuthoritativeGameState.CardRecord c = state.getCard(cardHint.cid);
@@ -963,6 +983,19 @@ public final class GameSession {
                 String a = sub.rawArgs.get(i);
                 if (i == 0 && "!2".equals(a)) continue; // 0-cost grow marker
                 args.add(a);
+            }
+            sendCached(opponentRole, "RQX", orderId, args);
+            return;
+        }
+
+        // Special Case: ActionManualChoiceHand (SELCH|<count>) paired with opponent's ActionPlayerChoiceCard
+        if ("SELCH".equals(sub.token) && "ActionPlayerChoiceCard".equals(actionName)) {
+            int count = (!sub.rawArgs.isEmpty()) ? parseIntSafe(sub.rawArgs.get(0), 0) : 0;
+            List<String> picked = state.pickRandomHandCardIds(opponentRole, count);
+            if (picked.isEmpty()) {
+                args.add("");
+            } else {
+                args.addAll(picked);
             }
             sendCached(opponentRole, "RQX", orderId, args);
             return;

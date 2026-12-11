@@ -409,11 +409,75 @@ public final class AuthoritativeGameState {
         return moved;
     }
 
+    /**
+     * Moves top/bottom card(s) from Main Deck directly onto Life Cloth (for ActionAddToLifeCloth heal).
+     */
+    public synchronized int addDeckCardsToLifeCloth(int role, int count, boolean fromTop) {
+        if (role < 0 || role >= players.length || count <= 0) return 0;
+        PlayerZones pz = players[role];
+        int added = 0;
+        for (int i = 0; i < count; i++) {
+            CardRecord c = popCard(role, "D", fromTop);
+            if (c == null) break;
+            c.zone = "LC";
+            c.originZone = "LC";
+            pz.lifeCloth.addLast(c);
+            added++;
+        }
+        return added;
+    }
+
+    /**
+     * Picks up to count distinct card IDs randomly from the given player's hand
+     * (used to resolve ActionManualChoiceHand / SELCH -> ActionPlayerChoiceCard).
+     */
+    public synchronized List<String> pickRandomHandCardIds(int role, int count) {
+        List<String> out = new ArrayList<>();
+        if (role < 0 || role >= players.length || count <= 0) return out;
+        List<CardRecord> pool = new ArrayList<>(players[role].hand);
+        if (pool.isEmpty()) {
+            for (CardRecord cr : cardsById.values()) {
+                if (cr.ownerRole == role && "H".equals(cr.zone)) {
+                    pool.add(cr);
+                }
+            }
+        }
+        Collections.shuffle(pool, rng);
+        int n = Math.min(count, pool.size());
+        for (int i = 0; i < n; i++) {
+            out.add(String.valueOf(pool.get(i).id));
+        }
+        return out;
+    }
+
+    /**
+     * Registers a dynamically created (ActionCraft) card if not yet present in cardsById.
+     */
+    public synchronized CardRecord registerKnownCardIfMissing(int cardId, int ownerRole, String imageSet, String zone) {
+        if (cardId == 0 || imageSet == null || imageSet.isEmpty()) return cardsById.get(cardId);
+        CardRecord existing = cardsById.get(cardId);
+        if (existing != null) return existing;
+        int effOwner = (ownerRole >= 0 && ownerRole < players.length)
+                ? ownerRole : (cardId > 0 ? ROLE_HOST : ROLE_GUEST);
+        CardRecord created = new CardRecord(cardId, effOwner, imageSet, (zone != null && !zone.isEmpty()) ? zone : "R");
+        cardsById.put(cardId, created);
+        return created;
+    }
+
     /** Called via META|MOVE when a known card changes zone on the client. */
     public synchronized void syncCardLocation(int cardId, String oldZone, String newZone) {
+        syncCardLocation(cardId, oldZone, newZone, null);
+    }
+
+    /** Called via META|MOVE when a known (or crafted) card changes zone on the client. */
+    public synchronized void syncCardLocation(int cardId, String oldZone, String newZone, String imageSet) {
         // Do not let pre-game UI animations / Mulligan pre-SELC setLocation mutate server authority
         if (!mulliganResolved) return;
         CardRecord c = cardsById.get(cardId);
+        if (c == null && imageSet != null && !imageSet.isEmpty()) {
+            int owner = (cardId > 0) ? ROLE_HOST : ROLE_GUEST;
+            c = registerKnownCardIfMissing(cardId, owner, imageSet, oldZone);
+        }
         if (c == null || newZone == null || newZone.isEmpty()) return;
         if (newZone.equals(c.zone)) return;
 

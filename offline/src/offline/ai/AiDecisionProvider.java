@@ -37,9 +37,16 @@ public interface AiDecisionProvider {
         public final Ability ability;
         public final SIGNIZonePosition targetLane;
         public final double heuristicScore;
+        public final String effectSnippet;
 
         public AiFreeAction(FreeActionKind kind, String label, Card3D card3D, CardIndex cardIndex,
                             Ability ability, SIGNIZonePosition targetLane, double heuristicScore) {
+            this(kind, label, card3D, cardIndex, ability, targetLane, heuristicScore, "");
+        }
+
+        public AiFreeAction(FreeActionKind kind, String label, Card3D card3D, CardIndex cardIndex,
+                            Ability ability, SIGNIZonePosition targetLane, double heuristicScore,
+                            String effectSnippet) {
             this.kind = kind;
             this.label = label;
             this.card3D = card3D;
@@ -47,6 +54,7 @@ public interface AiDecisionProvider {
             this.ability = ability;
             this.targetLane = targetLane;
             this.heuristicScore = heuristicScore;
+            this.effectSnippet = effectSnippet != null ? effectSnippet : "";
         }
 
         public static AiFreeAction pass(String reason) {
@@ -206,10 +214,23 @@ public interface AiDecisionProvider {
         }
     }
 
-    /** Choose the best free action in Main / Attack / Cut-In Phase (or PASS_PHASE). */
+    /** True when this provider uses an LLM that can evaluate unclassified/novel card text directly. */
+    default boolean isLlmHybridMode() {
+        return false;
+    }
+
+    /** True while an async LLM request is in-flight (prevents false stall diagnostics). */
+    default boolean isWaitingAsync() {
+        return false;
+    }
+
+    /** Choose the best free action in Main / Attack / Cut-In Phase (or PASS_PHASE / WAIT_ASYNC). */
     AiFreeAction chooseFreeAction(AiStateSerializer.AiBoardSnapshot state, List<AiFreeAction> legalActions);
 
-    /** Choose between minPicks and maxPicks indices from the validated card options. */
+    /**
+     * Choose between minPicks and maxPicks indices from the validated card options.
+     * May return null when an async LLM decision is still in-flight (caller retries next tick).
+     */
     List<Integer> chooseCardIndices(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
                                     List<AiCardOption> candidates, int minPicks, int maxPicks);
 
@@ -220,7 +241,18 @@ public interface AiDecisionProvider {
     /** Choose Yes (true) or No (false) for confirmation / Guard / ability prompts. */
     boolean chooseYesNo(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx);
 
-    /** Choose mode indices (from enabledModes) between minPicks and maxPicks. */
+    /**
+     * Async-capable Yes/No choice. Returns null while waiting for an in-flight LLM call;
+     * defaults to synchronous chooseYesNo(state, ctx).
+     */
+    default Boolean chooseYesNoAsync(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx) {
+        return chooseYesNo(state, ctx);
+    }
+
+    /**
+     * Choose mode indices (from enabledModes) between minPicks and maxPicks.
+     * May return null when an async LLM decision is still in-flight.
+     */
     List<Integer> chooseModeIndices(AiStateSerializer.AiBoardSnapshot state, AiPromptContext ctx,
                                     List<String> enabledModes, int minPicks, int maxPicks);
 

@@ -1,6 +1,11 @@
 import offline.ai.AiAbilityClassifier;
 import offline.ai.AiAbilityClassifier.AbilityProfile;
 import offline.ai.AiBoardEvaluator;
+import offline.ai.AiDeckAnalyzer;
+import offline.ai.AiDeckPlaybook;
+import offline.ai.AiDeckPlaybook.ArtsTimingRole;
+import offline.ai.AiDeckPlaybook.DeckMechanic;
+import offline.ai.AiDeckPlaybook.PlaybookSource;
 import offline.ai.AiDecisionProvider;
 import offline.ai.AiDecisionProvider.AiCardOption;
 import offline.ai.AiDecisionProvider.AiCatalogOption;
@@ -22,18 +27,25 @@ import offline.ai.AiTurnLookahead.TurnPlan;
 import offline.ai.HeuristicDecisionProvider;
 import offline.ai.LlmDecisionProvider;
 import offline.ai.LlmDecisionProvider.LlmChoiceResult;
+import offline.server.DeckFileLoader;
 import open.batoru.core.gameplay.GameConst.CardLocation;
 import open.batoru.core.gameplay.GameConst.GamePhase;
 import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
 import open.batoru.core.gameplay.pickers.TargetFilter.TargetHint;
 import open.batoru.data.CardConst.CardColor;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 /**
  * Unit tests for Phase 2 Tactical Heuristic AI (AiBoardEvaluator, HeuristicDecisionProvider, AiBoardSnapshot JSON).
@@ -54,7 +66,7 @@ public final class OfflineAiTest {
         }
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         testMulliganAndEnerScoring();
         testSigniLanePlacement();
         testTargetHintScoring();
@@ -75,6 +87,11 @@ public final class OfflineAiTest {
         testTurnPlanAndTwoTurnLookahead();
         testExchangeEnhanceGiganticSalvoAndSesameOil();
         testRilTacticsAndLrigGuardProtection();
+        testDeckAnalyzerStaticAndCacheRoundtrip();
+        testUniversalMechanicsAndMainPhaseShield();
+        testPlaybookGuidedMicroChoices();
+        testCardTextPromptAndOverlayLlmSchemas();
+        testEmblemArtsFirstPlayAndDefenseArtsAttackGuard();
         testCompactJsonSerialization();
 
         System.out.println("============================================");
@@ -1180,5 +1197,303 @@ public final class OfflineAiTest {
                 Collections.singletonList(handServ), 0, 1).size(), "CardPicker Guard skips picking Servant when LRIG protected");
 
         System.out.println("[PASS] testRilTacticsAndLrigGuardProtection");
+    }
+
+    private static void testDeckAnalyzerStaticAndCacheRoundtrip() throws Exception {
+        DeckFileLoader.ensureCardsLoaded();
+
+        // 1. Princess Ripple deck -> detects SONG_FRAGMENT + #F Ener priority!
+        Path ripplePath = Path.of("decks", "wixoss diva 2026 autumn", "top16", "01_1st_Ripple_Yamada.deck");
+        if (Files.exists(ripplePath)) {
+            DeckFileLoader.ParsedDeck d = DeckFileLoader.loadDeck(ripplePath);
+            AiDeckPlaybook pb = AiDeckAnalyzer.analyzeStatic(d.mainDeck, d.lrigDeck);
+            assertTrue(!pb.deckHash.isEmpty(), "Ripple deck hash is non-empty");
+            assertTrue(pb.lrigName.toLowerCase().contains("ripple"), "Ripple boss LRIG detected: " + pb.lrigName);
+            assertTrue(pb.hasMechanic(DeckMechanic.SONG_FRAGMENT), "Ripple deck detects SONG_FRAGMENT mechanic");
+            assertTrue(!pb.enerPriorityNames.isEmpty(), "Ripple deck detects #F Song Fragment cards for enerPriority");
+            String prompt = AiDeckAnalyzer.buildDeckAnalysisPrompt(d.mainDeck, d.lrigDeck, pb);
+            assertTrue(prompt.contains("LRIG_DECK:") && prompt.contains("MAIN_DECK:"), "Deck analysis prompt has LRIG & MAIN sections");
+        }
+
+        // 2. Tawil/Liwat deck -> detects ANGEL dominant tribal class & Liwat/Tawil LRIG!
+        Path tawilPath = Path.of("decks", "wixoss diva 2026 autumn", "top16", "03_TOP4_Tawil_Urushiha.deck");
+        if (Files.exists(tawilPath)) {
+            DeckFileLoader.ParsedDeck d = DeckFileLoader.loadDeck(tawilPath);
+            AiDeckPlaybook pb = AiDeckAnalyzer.analyzeStatic(d.mainDeck, d.lrigDeck);
+            assertTrue(pb.dominantClasses.contains("ANGEL"), "Tawil/Liwat deck detects ANGEL dominant class: " + pb.dominantClasses);
+            assertTrue(pb.lrigName.toLowerCase().contains("liwat") || pb.lrigName.toLowerCase().contains("tawil"),
+                    "Tawil/Liwat boss LRIG detected: " + pb.lrigName);
+        }
+
+        // 2b. Piruluk deck -> detects HAND_DISRUPTION!
+        Path pirulukPath = Path.of("decks", "wixoss diva 2026 autumn", "top16", "16_TOP16_Piruluk_Wakku.deck");
+        if (Files.exists(pirulukPath)) {
+            DeckFileLoader.ParsedDeck d = DeckFileLoader.loadDeck(pirulukPath);
+            AiDeckPlaybook pb = AiDeckAnalyzer.analyzeStatic(d.mainDeck, d.lrigDeck);
+            assertTrue(pb.hasMechanic(DeckMechanic.HAND_DISRUPTION) || pb.hasMechanic(DeckMechanic.FREEZE_CONTROL),
+                    "Piruluk deck detects HAND_DISRUPTION or FREEZE_CONTROL: " + pb.detectedMechanics);
+        }
+
+        // 3. Mel deck -> detects ACCE_CRAFT
+        Path melPath = Path.of("decks", "WX26_P1_Mel.deck");
+        if (Files.exists(melPath)) {
+            DeckFileLoader.ParsedDeck d = DeckFileLoader.loadDeck(melPath);
+            AiDeckPlaybook pb = AiDeckAnalyzer.analyzeStatic(d.mainDeck, d.lrigDeck);
+            assertTrue(pb.hasMechanic(DeckMechanic.ACCE_CRAFT), "Mel deck detects ACCE_CRAFT mechanic");
+        }
+
+        // 4. Playbook JSON roundtrip + LLM merge preserves static detections
+        Map<String, ArtsTimingRole> arts = new LinkedHashMap<>();
+        arts.put("Test Defense ARTS", ArtsTimingRole.DEFENSE_SAVE);
+        AiDeckPlaybook staticPb = new AiDeckPlaybook(
+                "abcdef1234567890", "Princess Ripple, Level 3", "Song Fragment",
+                "Charge #F cards into Ener.", Collections.singletonList("Charge #F early"),
+                EnumSet.of(DeckMechanic.SONG_FRAGMENT), Collections.singleton("WATER_BEAST"),
+                Collections.singleton("Ripple Lv1"), Collections.singleton("Song Card A"),
+                Collections.singleton("Boss Card"), arts, PlaybookSource.STATIC, "");
+
+        String llmJson = "{\"archetype\":\"Blue Song Control\",\"gameplan\":\"Grow to Lv3 and loop Song Fragments.\",\"combos\":[\"Put Song Card A in Ener\",\"Draw 4 with Exceed 3\"],\"mulliganKeep\":[\"Starter SIGNI\"],\"enerPriority\":[\"Song Card B\"],\"keyCards\":[\"Finisher Lv3\"],\"artsTiming\":{\"Big Finisher\":\"ATTACK_FINISHER\"}}";
+        AiDeckPlaybook llmPart = AiDeckPlaybook.fromLlmJson(llmJson, staticPb.deckHash, staticPb.lrigName, "qwen3:4b");
+        assertTrue(llmPart != null, "fromLlmJson parses valid LLM playbook");
+        AiDeckPlaybook merged = staticPb.mergeWithLlm(llmPart);
+        assertEquals(PlaybookSource.LLM_SYNTHESIZED, merged.source, "Merged playbook is LLM_SYNTHESIZED");
+        assertTrue(merged.hasMechanic(DeckMechanic.SONG_FRAGMENT), "Merged preserves static SONG_FRAGMENT");
+        assertTrue(merged.isEnerPriority("Song Card A") && merged.isEnerPriority("Song Card B"), "Merged unions enerPriority");
+        assertEquals(ArtsTimingRole.ATTACK_FINISHER, merged.getArtsTiming("Big Finisher"), "Merged includes LLM artsTiming");
+
+        String serialized = merged.toJson();
+        AiDeckPlaybook restored = AiDeckPlaybook.fromJson(serialized);
+        assertTrue(restored != null, "Playbook JSON roundtrip succeeds");
+        assertEquals("Blue Song Control", restored.archetype, "Roundtrip preserves archetype");
+        assertEquals(PlaybookSource.LLM_SYNTHESIZED, restored.source, "Roundtrip preserves source");
+        assertTrue(restored.hasMechanic(DeckMechanic.SONG_FRAGMENT), "Roundtrip preserves mechanics");
+        assertTrue(restored.toCompactPromptBlock().contains("PLAYBOOK:"), "Compact prompt block has PLAYBOOK header");
+
+        System.out.println("[PASS] testDeckAnalyzerStaticAndCacheRoundtrip");
+    }
+
+    private static void testUniversalMechanicsAndMainPhaseShield() {
+        // 1. Princess Ripple Lv3 #F Song Fragment ability (was previously -10.0 and hidden!)
+        AbilityProfile rippleFrag = AiAbilityClassifier.classifyText(
+                "@A $T1 @[Put 1 card with #F from your ener zone into the trash]@: This LRIG uses the #F @[Song Fragment]@ ability of that card.",
+                0, null, 0, 0, 0, false, true, false, false, false, false, true);
+        assertTrue(rippleFrag.usesSpecialGimmick, "Ripple #F classified as usesSpecialGimmick");
+        AiBoardSnapshot lv3Board = makeBoard(3, 5, 5, 4, Collections.emptyList(),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp", 3, 12000, false)));
+        double rippleScore = AiMainPhasePlanner.scoreMainPhaseAbility(lv3Board, rippleFrag, false, AiDifficulty.HARD);
+        assertTrue(rippleScore > 0.0, "Ripple #F scores positive in Main Phase: " + rippleScore);
+
+        // 2. Tawil-Tre Primal shield in Main Phase (was previously -60.0 and blocked!)
+        AbilityProfile tawilPrimal = AiAbilityClassifier.classifyText(
+                "@A $G1 @[@|Primal|@]@ %W0: Until the end of your opponent's next turn, this LRIG gains: @C: If you would be damaged, you may discard 1 card instead.",
+                0, null, 0, 0, 0, false, false, false, false, false, false, true);
+        assertTrue(tawilPrimal.isMainPhaseShield, "Tawil Primal classified as isMainPhaseShield");
+        double tawilScore = AiMainPhasePlanner.scoreMainPhaseAbility(lv3Board, tawilPrimal, false, AiDifficulty.HARD);
+        assertTrue(tawilScore > 20.0, "Tawil Primal scores strongly positive in Main Phase: " + tawilScore);
+
+        // 3. Blue/Black opponent discard, Self-Mill, Direct Life Crush
+        AbilityProfile oppDisc = AiAbilityClassifier.classifyText(
+                "Your opponent discards 2 cards from their hand.", 1, null, 0, 0, 0, false, false, false, false, true, false, true);
+        assertTrue(oppDisc.oppDiscards, "Opponent discard classified as oppDiscards");
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(lv3Board, oppDisc, false, AiDifficulty.HARD) > 0.0,
+                "Opponent discard scores positive when opponent has cards in hand");
+
+        AbilityProfile selfMill = AiAbilityClassifier.classifyText(
+                "Put the top 4 cards of your deck into the trash.", 0, null, 0, 0, 0, false, false, false, false, false, false, true);
+        assertTrue(selfMill.millsSelf, "Self-mill classified as millsSelf");
+
+        AbilityProfile lifeCrush = AiAbilityClassifier.classifyText(
+                "Crush 1 of your opponent's life cloth.", 2, null, 0, 0, 0, false, false, false, true, false, false, true);
+        assertTrue(lifeCrush.crushesLife && !lifeCrush.healsOrAddsLife, "Direct Life Crush classified as crushesLife (not heal)");
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(lv3Board, lifeCrush, true, AiDifficulty.HARD) > 30.0,
+                "Direct Life Crush scores high");
+
+        // 4. Clean markup stripper for LLM prompts
+        String cleaned = AiAbilityClassifier.cleanCardTextForPrompt("@A $T1 %B @[Trash 1 #F]@: Draw 2 cards.", 100);
+        assertTrue(cleaned.contains("[Act]") && cleaned.contains("[B]") && cleaned.contains("[SongFrag]") && !cleaned.contains("@["),
+                "cleanCardTextForPrompt strips Open!batoru markup cleanly: " + cleaned);
+
+        System.out.println("[PASS] testUniversalMechanicsAndMainPhaseShield");
+    }
+
+    private static void testPlaybookGuidedMicroChoices() {
+        AiDeckPlaybook ripplePb = new AiDeckPlaybook(
+                "hash1", "Princess Ripple, Level 3", "Song Fragment Control",
+                "Charge #F cards into Ener.", Collections.singletonList("Charge #F early"),
+                EnumSet.of(DeckMechanic.SONG_FRAGMENT, DeckMechanic.HAND_DISRUPTION), Collections.emptySet(),
+                Collections.singleton("Ripple Engine Lv1"), Collections.singleton("Melody Song #F"),
+                Collections.singleton("Poseidona Boss"), Collections.emptyMap(), PlaybookSource.LLM_SYNTHESIZED, "qwen3:4b");
+
+        Map<CardColor, Integer> enerByColor = new EnumMap<>(CardColor.class);
+        enerByColor.put(CardColor.BLUE, 1);
+        AiBoardSnapshot pbBoard = new AiBoardSnapshot(
+                2, GamePhase.ENER, true, false, 1, 2.0, 0, "BLUE", false,
+                6, 6, 5, 5, 28, 28, 1, 1, enerByColor,
+                Collections.emptyList(), Collections.emptyList(),
+                1, 0, 0, 1, false, 1, new EnumMap<>(CardColor.class), 0, Collections.emptyList(),
+                0, 0, Collections.emptyList(), 0, 0, "", false, ripplePb);
+
+        AiCardOption songCard = new AiCardOption(0, null, null, "Melody Song #F", "TEST-F", "SIGNI",
+                2, 5000, "BLUE", true, CardLocation.HAND, false, false, false,
+                false, false, false, false, false, false, false, "#F Draw 1");
+        AiCardOption normalLv2 = new AiCardOption(1, null, null, "Poseidona Boss", "TEST-B", "SIGNI",
+                2, 5000, "BLUE", true, CardLocation.HAND, false, false, false,
+                false, false, false, false, false, false, false, "Normal Lv2");
+
+        double songEnerScore = AiBoardEvaluator.scoreEnerCharge(pbBoard, songCard);
+        double bossEnerScore = AiBoardEvaluator.scoreEnerCharge(pbBoard, normalLv2);
+        assertTrue(songEnerScore > bossEnerScore + 30.0,
+                "Playbook prioritizes charging #F Song Fragment card over Key Card: song=" + songEnerScore + " vs boss=" + bossEnerScore);
+
+        AiCardOption engineLv1 = card(2, "Ripple Engine Lv1", "SIGNI", 2, 5000, "BLUE", true, false, false);
+        AiCardOption randomLv2 = card(3, "Random Lv2", "SIGNI", 2, 5000, "BLUE", true, false, false);
+        assertTrue(AiBoardEvaluator.scoreMulliganReturn(pbBoard, engineLv1) < AiBoardEvaluator.scoreMulliganReturn(pbBoard, randomLv2),
+                "Playbook keeps mulliganKeep card over identical generic card");
+
+        double discModeScore = AiBoardEvaluator.scoreModeChoice(pbBoard, "Your opponent discards 1 card from their hand.");
+        double vanillaModeScore = AiBoardEvaluator.scoreModeChoice(pbBoard, "Target 1 SIGNI.");
+        assertTrue(discModeScore > vanillaModeScore, "Playbook HAND_DISRUPTION boosts discard mode choice");
+
+        System.out.println("[PASS] testPlaybookGuidedMicroChoices");
+    }
+
+    private static void testCardTextPromptAndOverlayLlmSchemas() {
+        AiDeckPlaybook pb = new AiDeckPlaybook(
+                "hash2", "Princess Ripple, Level 3", "Song Fragment Control",
+                "Charge #F cards and trigger Song Fragments.", Collections.singletonList("Charge #F early"),
+                EnumSet.of(DeckMechanic.SONG_FRAGMENT), Collections.emptySet(),
+                Collections.emptySet(), Collections.singleton("Song Card"), Collections.emptySet(),
+                Collections.emptyMap(), PlaybookSource.LLM_SYNTHESIZED, "qwen3:4b");
+
+        Map<CardColor, Integer> ener = new EnumMap<>(CardColor.class);
+        ener.put(CardColor.BLUE, 3);
+        AiBoardSnapshot st = new AiBoardSnapshot(
+                3, GamePhase.MAIN, true, false, 3, 6.0, 0, "BLUE", false,
+                5, 5, 5, 4, 24, 24, 3, 2, ener,
+                Collections.emptyList(), Collections.emptyList(),
+                1, 4, 2, 3, false, 0, new EnumMap<>(CardColor.class), 2, Collections.emptyList(),
+                0, 0, Collections.emptyList(), 2, 1, "", false, pb);
+
+        List<AiFreeAction> opts = Arrays.asList(
+                AiFreeAction.pass("end main phase"),
+                new AiFreeAction(FreeActionKind.ACTIVATE_FIELD_ABILITY, "Princess Ripple [Act, 0E: Special] @0",
+                        null, null, null, null, 26.0, "Trash 1 [SongFrag] from Ener: use its ability.")
+        );
+        String freePrompt = LlmDecisionProvider.buildFreeActionPrompt(st, opts, AiDifficulty.HARD, true);
+        assertTrue(freePrompt.contains("PLAYBOOK:") && freePrompt.contains("Song Fragment Control"),
+                "FreeAction prompt injects PLAYBOOK header");
+        assertTrue(freePrompt.contains("EnerColors=B3") && freePrompt.contains("Trash 4/2"),
+                "FreeAction prompt shows EnerColors and Trash counts");
+        assertTrue(freePrompt.contains(":: Trash 1 [SongFrag]"),
+                "FreeAction prompt includes real card effectSnippet after ::");
+
+        // Multi-choice overlay prompt & schema (including valid empty Mulligan [] when minPicks==0)
+        String cardPrompt = LlmDecisionProvider.buildCardChoicePrompt(st,
+                new AiPromptContext(PromptKind.MULLIGAN, "Mulligan", "Return cards", null, true),
+                Arrays.asList(card(0, "Card A", "SIGNI", 1, 3000, "BLUE", true, false, false),
+                        card(1, "Card B", "SIGNI", 3, 12000, "BLUE", true, false, false)),
+                0, 2, true);
+        assertTrue(cardPrompt.contains("PROMPT: MULLIGAN") && cardPrompt.contains("RETURN/REDRAW"),
+                "Mulligan prompt explains return semantics");
+
+        String multiReq = LlmDecisionProvider.buildMultiChoiceRequestJson(
+                "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", cardPrompt);
+        assertTrue(multiReq.contains("\"json_schema\"") && multiReq.contains("\"choices\"") && multiReq.contains("\"reasoning_effort\":\"none\""),
+                "Multi-choice Ollama request uses strict json_schema + reasoning_effort=none");
+
+        List<Integer> emptyMulligan = LlmDecisionProvider.parseMultiChoiceIndicesAllowEmpty("{\"choices\": []}", 5, 0, 5);
+        assertTrue(emptyMulligan != null && emptyMulligan.isEmpty(), "Empty [] is valid when minPicks==0 (keep all)");
+        List<Integer> invalidEmpty = LlmDecisionProvider.parseMultiChoiceIndicesAllowEmpty("{\"choices\": []}", 5, 1, 2);
+        assertTrue(invalidEmpty == null, "Empty [] returns null (triggers fallback) when minPicks>=1");
+
+        // Yes/No schema & parser
+        String ynReq = LlmDecisionProvider.buildYesNoRequestJson(
+                "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", "prompt");
+        assertTrue(ynReq.contains("\"yes\"") && ynReq.contains("\"boolean\""), "Yes/No schema enforces boolean yes");
+        assertEquals(Boolean.TRUE, LlmDecisionProvider.parseYesNoChoice("{\"yes\": true}"), "parseYesNoChoice true");
+        assertEquals(Boolean.FALSE, LlmDecisionProvider.parseYesNoChoice("<think>no</think>{\"yes\":false}"), "parseYesNoChoice false");
+        assertTrue(LlmDecisionProvider.parseYesNoChoice("garbage") == null, "parseYesNoChoice invalid -> null");
+
+        System.out.println("[PASS] testCardTextPromptAndOverlayLlmSchemas");
+    }
+
+    private static void testEmblemArtsFirstPlayAndDefenseArtsAttackGuard() {
+        // 1. All 5 permanent game-long Emblem ARTS MUST play FIRST on Turn 1 (even with 0 opp SIGNI & full Lv1 hand!)
+        List<AiCardOption> t1GoodHand = Arrays.asList(
+                card(0, "Lv1 A", "SIGNI", 1, 3000, "BLUE", true, false, false),
+                card(1, "Lv1 B", "SIGNI", 1, 3000, "BLUE", true, false, false),
+                card(2, "Lv1 C", "SIGNI", 1, 3000, "BLUE", true, false, false),
+                card(3, "Servant #", "SIGNI", 1, 2000, "COLORLESS", true, true, false),
+                card(4, "Lv2 A", "SIGNI", 2, 5000, "BLUE", true, false, false));
+        AiBoardSnapshot turn1EmptyOpp = new AiBoardSnapshot(
+                1, GamePhase.MAIN, true, false, 1, 2.0, 0, "BLUE", false,
+                7, 7, 5, 5, 30, 30, 1, 0, new EnumMap<>(CardColor.class),
+                Collections.emptyList(), Collections.emptyList(),
+                1, 0, 0, 0, false, 1, new EnumMap<>(CardColor.class), 0, t1GoodHand);
+
+        String[] emblemDescs = new String[]{
+                "During this game, you gain the following abilities: @C: Your maximum hand size is increased by 2. @U: At the beginning of your ener phase, draw 1 card.",
+                "During this game, you gain the following abilities: @C: Your opponent can't [[Guard]] unless they pay %X. @A $T1: Gain 1 [[LRIG Barrier]].",
+                "During this game, you gain the following abilities: @U: Whenever your opponent's Life Burst activates, trash 1 opp ener. @A $T1: Target 1 of your opponent's SIGNI, and banish it.",
+                "During this game, you gain the following abilities: @C: Guard from ener. @U: At the beginning of your ener phase, [[Ener Charge 1]].",
+                "During this game, you gain the following abilities: @U $G1: Opponent refresh penalty. @U $T1: Target 1 of your opponent's SIGNI, power -5000."
+        };
+        String[] emblemNames = new String[]{
+                "Blizzard Wing", "Star Dust", "Riding Through the Flames", "One Form Divided into Many", "Scissor Hands"
+        };
+        for (int i = 0; i < emblemDescs.length; i++) {
+            AbilityProfile p = AiAbilityClassifier.classifyText(emblemDescs[i], 0, null, 0, 0, 0,
+                    false, false, false, true, false, false, true);
+            assertTrue(p.isGameLongEmblem, emblemNames[i] + " classified as isGameLongEmblem");
+            assertTrue(AiBoardEvaluator.isAbilityUsefulForBoard(turn1EmptyOpp, emblemDescs[i], false, true, false, false, 0),
+                    emblemNames[i] + " is ALWAYS useful on Turn 1 even with 0 opp SIGNI");
+            double sc = AiMainPhasePlanner.scoreMainPhaseAbility(turn1EmptyOpp, p, true, AiDifficulty.HARD);
+            assertTrue(sc >= 150.0, emblemNames[i] + " plays FIRST on Turn 1 (score >= 150): " + sc);
+            assertTrue(AiAbilityClassifier.describeCompact(emblemNames[i], p).contains("Emblem"),
+                    emblemNames[i] + " compact label includes Emblem tag");
+        }
+
+        // 2. Saint Veil (opponent-turn defense ARTS) NEVER fires during AI's own ATTACK_PRE!
+        AbilityProfile saintVeil = AiAbilityClassifier.classifyText(
+                "Choose 1 of the following: $$1 Look at top 5, put up to 2 into ener. $$2 If it is your opponent's turn, you may pay %W %X. All opponent LRIG and SIGNI lose abilities.",
+                0, null, 0, 0, 0, false, false, false, true, false, false, true);
+        assertTrue(saintVeil.hasOpponentTurnClause, "Saint Veil classified with hasOpponentTurnClause");
+        AiBoardSnapshot nonLethalAtkPre = new AiBoardSnapshot(
+                2, GamePhase.ATTACK_PRE, true, false, 1, 2.0, 2, "WHITE", false,
+                7, 7, 4, 4, 28, 28, 3, 2, new EnumMap<>(CardColor.class),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Own Lv1", 1, 3000, false)),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp Lv1", 1, 3000, false)));
+        assertTrue(AiMainPhasePlanner.scoreAttackPreAbility(nonLethalAtkPre, saintVeil, "Saint Veil", AiDifficulty.HARD) < 0.0,
+                "Saint Veil NEVER fires during own ATTACK_PRE");
+
+        // 3. Gothically Boundary (Defense-role Attack removal ARTS):
+        //    HOLD during own non-lethal ATTACK_PRE (Turn 2, oppLife=7), FIRE on LETHAL ATTACK_PRE, and FIRE on opp ATTACK_DEF!
+        AbilityProfile gothically = AiAbilityClassifier.classifyText(
+                "Target 1 of your opponent's SIGNI with power 8000 or less, and return it to their hand. &E4 or more@0 Instead, target 1 of your opponent's SIGNI, and return it to their hand.",
+                1, null, 0, 0, 0, false, false, false, true, false, true, false);
+        double gothNonLethal = AiMainPhasePlanner.scoreAttackPreAbility(nonLethalAtkPre, gothically, "Gothically Boundary", AiDifficulty.HARD);
+        assertTrue(gothNonLethal < 0.0, "Gothically Boundary HELD during own non-lethal Turn 2 ATTACK_PRE: " + gothNonLethal);
+
+        AiBoardSnapshot lethalAtkPre = new AiBoardSnapshot(
+                7, GamePhase.ATTACK_PRE, true, false, 3, 6.0, 6, "WHITE", false,
+                4, 1, 4, 2, 18, 18, 4, 2, new EnumMap<>(CardColor.class),
+                Arrays.asList(
+                        new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Own A", 3, 12000, false),
+                        new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Own B", 2, 8000, false)),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp Blocker", 2, 8000, false)));
+        double gothLethal = AiMainPhasePlanner.scoreAttackPreAbility(lethalAtkPre, gothically, "Gothically Boundary", AiDifficulty.HARD);
+        assertTrue(gothLethal > 40.0, "Gothically Boundary FIRES when closing out LETHAL ATTACK_PRE: " + gothLethal);
+
+        AiBoardSnapshot oppDefBoard = new AiBoardSnapshot(
+                5, GamePhase.ATTACK_DEF, false, false, 2, 4.0, 2, "WHITE", false,
+                3, 5, 3, 4, 22, 22, 3, 3, new EnumMap<>(CardColor.class),
+                Collections.emptyList(),
+                Arrays.asList(
+                        new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Opp Attacker 1", 2, 8000, false),
+                        new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Opp Attacker 2", 2, 8000, false)));
+        double gothDef = AiMainPhasePlanner.scoreDefenseAbility(oppDefBoard, gothically, AiDifficulty.HARD);
+        assertTrue(gothDef > 30.0, "Gothically Boundary FIRES during opponent ATTACK_DEF: " + gothDef);
+
+        System.out.println("[PASS] testEmblemArtsFirstPlayAndDefenseArtsAttackGuard");
     }
 }

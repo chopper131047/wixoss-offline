@@ -43,7 +43,8 @@ public final class OfflineConfig {
 
     public static final String DEFAULT_LLM_ENDPOINT = "http://localhost:11434/v1/chat/completions";
     public static final String DEFAULT_LLM_MODEL = "qwen3:4b";
-    public static final int DEFAULT_LLM_TIMEOUT_MS = 6000;
+    public static final int DEFAULT_LLM_TIMEOUT_MS = 8000;
+    public static final int DEFAULT_LLM_ANALYSIS_TIMEOUT_MS = 45000;
 
     public static boolean isOfflineEnabled() {
         return "true".equalsIgnoreCase(System.getProperty(PROP_ENABLED, "false"));

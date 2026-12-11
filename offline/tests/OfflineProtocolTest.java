@@ -562,10 +562,67 @@ public final class OfflineProtocolTest {
             assertEquals("-41", growRqxH1120.getDataArgument(4), "Host Grow RQX enerId2 preserved");
             assertEquals("G", growRqxH1120.getDataArgument(5), "Host Grow RQX color2 preserved");
 
+            // 11k. Regression test for ActionManualChoiceHand (SELCH|<count>) paired with opponent ActionPlayerChoiceCard (G7 Tamago fix)
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1130", "ActionPlayerChoiceCard"));
+            Thread.sleep(20);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("SELCH", GameSession.HOST_KEY, "1130", "2"));
+            PacketParser selchxH = recv(hostSock);
+            PacketParser selchRqxG = recv(guestSock);
+            assertEquals("SELCHX", selchxH.getPacketDataToken(), "Host receives SELCHX for ActionManualChoiceHand");
+            assertEquals("!1", selchxH.getDataArgument(1), "SELCHX confirms !1");
+            assertEquals("RQX", selchRqxG.getPacketDataToken(), "Guest receives RQX for paired ActionPlayerChoiceCard");
+            assertEquals("1130", selchRqxG.getDataArgument(0), "Guest SELCH RQX order=1130");
+            assertEquals(3, selchRqxG.getDataArgsNum(), "Guest SELCH RQX carries 2 picked hand card IDs (order + 2 ids)");
+
+            // 11l. Regression test for ActionAddToLifeCloth (META|ADD_LC) keeping Life Cloth in sync for ActionCrush (G3 Sanga fix)
+            int lcBeforeAdd = st.getPlayer(1).lifeCloth.size();
+            int deckBeforeAdd = st.getPlayer(1).mainDeck.size();
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ADD_LC", "1140", "1", "1", "TOP"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ADD_LC", "1140", "1", "1", "TOP"));
+            Thread.sleep(25);
+            assertEquals(lcBeforeAdd + 1, st.getPlayer(1).lifeCloth.size(), "META|ADD_LC adds 1 card to Guest Life Cloth (deduplicated across both clients)");
+            assertEquals(deckBeforeAdd - 1, st.getPlayer(1).mainDeck.size(), "META|ADD_LC pops 1 card from Guest Main Deck");
+
+            // 11m. Regression test for dynamically crafted token card MOVE + ACTLRIG expansion (G1 Zeal/Yamino fix)
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "MOVE", "-54", "R", "DL", "WX25-P1-TK2"));
+            Thread.sleep(25);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("ACTLRIG", GameSession.GUEST_KEY, "1150", "-54"));
+            PacketParser actlrigxG = recvToken(guestSock, "ACTLRIGX");
+            PacketParser actlrigH = recvToken(hostSock, "ACTLRIG");
+            assertEquals("ACTLRIGX", actlrigxG.getPacketDataToken(), "Guest gets ACTLRIGX for crafted token -54");
+            assertEquals("ACTLRIG", actlrigH.getPacketDataToken(), "Host gets ACTLRIG push for crafted token -54");
+            assertTrue(actlrigH.getDataArgument(1).startsWith("-54~") && actlrigH.getDataArgument(1).endsWith("~DL"),
+                    "Host ACTLRIG push expands crafted token -54 with ~img~DL: " + actlrigH.getDataArgument(1));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RRX", GameSession.HOST_KEY, "1150"));
+
+            // 11n. Regression test for under-LRIG ("L") ActionReveal via CARD_HINT (G8 Remember/Mahomaho fix)
+            AuthoritativeGameState.CardRecord hostCardForL = st.getPlayer(0).hand.get(0);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "1160", "ActionReveal", "tp=1", "tc=5", "cid=0", "loc=L", "owner=0"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1160", "ActionReveal"));
+            Thread.sleep(20);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "CARD_HINT", "1160", String.valueOf(hostCardForL.id), "L", "0", hostCardForL.imageSet));
+            PacketParser revealRqxG = recv(guestSock);
+            assertEquals("RQX", revealRqxG.getPacketDataToken(), "Guest receives RQX for under-LRIG ActionReveal via CARD_HINT");
+            assertEquals("1160", revealRqxG.getDataArgument(0), "Reveal RQX order=1160");
+            assertTrue(revealRqxG.getDataArgument(1).startsWith(hostCardForL.id + "~"),
+                    "Reveal RQX carries shortToken id~img for dummy CardIndex: " + revealRqxG.getDataArgument(1));
+
+            // 11o. Regression test for post-SELCH ActionDiscard resolved via owner's CARD_HINT (G4/G6/G7 fix!)
+            AuthoritativeGameState.CardRecord guestDiscCard = st.getPlayer(1).hand.get(0);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "1165", "ActionDiscard", "tp=0", "tc=5", "cid=0", "loc=H", "owner=1"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1165", "ActionDiscard"));
+            Thread.sleep(20);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "CARD_HINT", "1165", String.valueOf(guestDiscCard.id), "H", "1", guestDiscCard.imageSet));
+            PacketParser discRqxH = recvToken(hostSock, "RQX");
+            assertEquals("RQX", discRqxH.getPacketDataToken(), "Host receives RQX for post-SELCH ActionDiscard via owner's CARD_HINT");
+            assertEquals("1165", discRqxH.getDataArgument(0), "Post-SELCH ActionDiscard RQX order=1165");
+            assertTrue(discRqxH.getDataArgument(1).startsWith(guestDiscCard.id + "~"),
+                    "Post-SELCH ActionDiscard RQX carries guest card token: " + discRqxH.getDataArgument(1));
+
             // 12. Regression test for Surrender (GG -> sender gets GGX$!1|0, opponent gets GG$0|1|1)
             send(guestSock, localhost, testGamePort, PacketUtil.buildPacket("GG", GameSession.GUEST_KEY));
-            PacketParser ggxG = recv(guestSock);
-            PacketParser ggH = recv(hostSock);
+            PacketParser ggxG = recvToken(guestSock, "GGX");
+            PacketParser ggH = recvToken(hostSock, "GG");
             assertEquals("GGX", ggxG.getPacketDataToken(), "Surrendering player gets GGX");
             assertEquals("!1", ggxG.getDataArgument(0), "GGX arg[0] MUST be !1 so OverlayGameControls shows Lose screen!");
             assertTrue(ggxG.getDataArgsNum() >= 2, "GGX has >= 2 args");
@@ -579,6 +636,14 @@ public final class OfflineProtocolTest {
     private static void send(DatagramSocket sock, InetAddress addr, int port, String wire) throws Exception {
         byte[] b = wire.getBytes(StandardCharsets.UTF_8);
         sock.send(new DatagramPacket(b, b.length, addr, port));
+    }
+
+    private static PacketParser recvToken(DatagramSocket sock, String expectedToken) throws Exception {
+        PacketParser pp = recv(sock);
+        for (int i = 0; i < 10 && !expectedToken.equals(pp.getPacketDataToken()); i++) {
+            pp = recv(sock);
+        }
+        return pp;
     }
 
     private static PacketParser recv(DatagramSocket sock) throws Exception {

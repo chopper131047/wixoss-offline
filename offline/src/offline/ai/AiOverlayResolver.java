@@ -292,7 +292,9 @@ public final class AiOverlayResolver {
         PromptKind kind = (state != null && state.guardStep) ? PromptKind.GUARD_YES_NO : PromptKind.CHOICE_YES_NO;
         boolean costRed = (kind != PromptKind.GUARD_YES_NO) && looksLikeCostReductionPrompt(title, effectiveDesc, w.getAlias());
         AiPromptContext ctx = new AiPromptContext(kind, title, effectiveDesc, null, true, costRed);
-        boolean yes = provider.chooseYesNo(state, ctx);
+        Boolean yesObj = provider.chooseYesNoAsync(state, ctx);
+        if (yesObj == null) return false; // Waiting for async LLM response
+        boolean yes = yesObj;
         Button btnYes = getField(w, "buttonYes", Button.class);
         Button btnNo = getField(w, "buttonNo", Button.class);
 
@@ -320,7 +322,9 @@ public final class AiOverlayResolver {
     private boolean handleChoiceByRef(OverlayWindowChoiceByRef w, AiBoardSnapshot state, String title, String desc) {
         String effectiveDesc = (desc != null && !desc.isEmpty()) ? desc : extractNodeText(w.getContentNode());
         AiPromptContext ctx = new AiPromptContext(PromptKind.CHOICE_YES_NO, title, effectiveDesc, null, true);
-        boolean yes = provider.chooseYesNo(state, ctx);
+        Boolean yesObj = provider.chooseYesNoAsync(state, ctx);
+        if (yesObj == null) return false; // Waiting for async LLM response
+        boolean yes = yesObj;
         // OverlayWindowChoiceByRef hides buttonConfirm (index 0) and places option buttons at 1..N-1
         List<Button> visibleOptions = new ArrayList<>();
         for (int i = 0; i < w.getTotalButtons(); i++) {
@@ -389,6 +393,7 @@ public final class AiOverlayResolver {
 
         AiPromptContext ctx = new AiPromptContext(PromptKind.CHOICE_MODE, title, desc, null, minPicks == 0);
         List<Integer> picks = provider.chooseModeIndices(state, ctx, labels, minPicks, maxPicks);
+        if (picks == null) return false; // Waiting for async LLM response
         log("ChoiceMode (enabled=" + enabledRows.size() + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + picks);
 
         List<HBox> clickedRows = new ArrayList<>();
@@ -470,6 +475,7 @@ public final class AiOverlayResolver {
         }
         AiPromptContext ctx = new AiPromptContext(PromptKind.CATALOG_CRAFT, title, desc, null, false);
         List<Integer> chosen = provider.chooseCatalogOptions(state, ctx, catalogOpts, minPicks);
+        if (chosen == null) return false; // Waiting for async LLM response
         List<String> fakeArgs = new ArrayList<>();
         List<String> chosenNames = new ArrayList<>();
         for (int idx : chosen) {
@@ -748,9 +754,10 @@ public final class AiOverlayResolver {
         TargetHint liveHint = getActiveActionTargetHint();
         TargetHint hint = (liveHint != null) ? liveHint : refineTargetHint(inferTargetHint(title, desc), title, desc, validOpts);
         AiPromptContext ctx = new AiPromptContext(kind, title, desc, hint, minPicks == 0);
+        List<Integer> rawChosen = provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks);
+        if (rawChosen == null) return false; // Waiting for async LLM response
         List<Integer> chosen = adjustForChoiceLogic(
-                provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
-                validCards.size(), minPicks, maxPicks, choiceLogic);
+                rawChosen, validCards.size(), minPicks, maxPicks, choiceLogic);
 
         // Toggle chosen CardEntry nodes inside content HBox (or via picker)
         HBox contentBox = getField(w, "content", HBox.class);
@@ -865,9 +872,10 @@ public final class AiOverlayResolver {
         TargetHint liveHint = getActiveActionTargetHint();
         TargetHint hint = (liveHint != null) ? liveHint : refineTargetHint(inferTargetHint(title, enrichedDesc), title, enrichedDesc, validOpts);
         AiPromptContext ctx = new AiPromptContext(kind, title, enrichedDesc, hint, minPicks == 0);
+        List<Integer> rawChosen = provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks);
+        if (rawChosen == null) return false; // Waiting for async LLM response
         List<Integer> chosen = adjustForChoiceLogic(
-                provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
-                validCards.size(), minPicks, maxPicks, choiceLogic);
+                rawChosen, validCards.size(), minPicks, maxPicks, choiceLogic);
 
         log("CardPicker (" + kind + ", valid=" + validCards.size() + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + chosen.size());
         for (int idx : chosen) {
@@ -1131,8 +1139,11 @@ public final class AiOverlayResolver {
             log("ZonePicker (valid=" + validZones.size() + ") -> preferred lane " + pref);
             picker.pick(chosenZone);
         } else {
-            AiPromptContext ctx = new AiPromptContext(PromptKind.TARGET_ZONE, "Zone", "", null, minPicks == 0);
-            List<Integer> picks = provider.chooseZoneIndices(state, ctx, validOpts, minPicks, maxPicks);
+            // If this ZonePicker was opened by an intentional PLAY_SIGNI (pref != null), always pick >= 1 valid zone
+            // instead of picking 0 and cancelling into an infinite PLAY_SIGNI retry loop!
+            int effMin = (pref != null && !validOpts.isEmpty()) ? Math.max(1, minPicks) : minPicks;
+            AiPromptContext ctx = new AiPromptContext(PromptKind.TARGET_ZONE, "Zone", "", null, effMin == 0);
+            List<Integer> picks = provider.chooseZoneIndices(state, ctx, validOpts, effMin, maxPicks);
             StringBuilder pickedNames = new StringBuilder();
             for (int idx : picks) {
                 if (isPickerLocked(picker)) break;
