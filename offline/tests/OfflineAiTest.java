@@ -861,18 +861,20 @@ public final class OfflineAiTest {
         List<Integer> multi = LlmDecisionProvider.parseMultiChoiceIndices("{\"choices\": [2, 0]}", 3, 1, 2);
         assertEquals(Arrays.asList(2, 0), multi, "Parses multi-choice JSON array");
 
-        // Verify Ollama payload disables thinking (for qwen3:4b), sets keep_alive=15m, and enforces JSON format
+        // Verify Ollama payload disables thinking (for qwen3:4b), sets keep_alive=15m, and enforces strict json_schema
         String ollamaBody = LlmDecisionProvider.buildChatCompletionRequestJson(
                 "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", "usr");
-        assertTrue(ollamaBody.contains("\"think\":false"), "Ollama request disables thinking mode for fast qwen3:4b turns");
+        assertTrue(ollamaBody.contains("\"think\":false"), "Ollama request disables thinking mode (legacy flag)");
+        assertTrue(ollamaBody.contains("\"reasoning_effort\":\"none\""), "Ollama 0.40+ request sets reasoning_effort=none for qwen3:4b");
         assertTrue(ollamaBody.contains("\"keep_alive\":\"15m\""), "Ollama request keeps model hot in VRAM for 15m");
-        assertTrue(ollamaBody.contains("\"response_format\":{\"type\":\"json_object\"}"), "Request enforces JSON response_format");
+        assertTrue(ollamaBody.contains("\"type\":\"json_schema\""), "Ollama request enforces strict json_schema response_format");
 
-        // Verify Cloud OpenAI/Gemini payload omits Ollama-only keys
+        // Verify Cloud OpenAI/Gemini payload omits Ollama-only keys and uses json_object
         String cloudBody = LlmDecisionProvider.buildChatCompletionRequestJson(
                 "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", "sys", "usr");
         assertTrue(!cloudBody.contains("\"think\""), "Cloud OpenAI request omits Ollama-only think flag");
         assertTrue(!cloudBody.contains("\"keep_alive\""), "Cloud OpenAI request omits Ollama-only keep_alive flag");
+        assertTrue(cloudBody.contains("\"type\":\"json_object\""), "Cloud OpenAI request enforces json_object");
 
         // Verify /api/tags derivation & model list parsing
         assertEquals("http://localhost:11434/api/tags",
@@ -968,7 +970,9 @@ public final class OfflineAiTest {
         assertTrue(nextPrompt.contains("2-TURN LOOKAHEAD:"), "LLM prompt includes 2-TURN LOOKAHEAD rollouts");
         assertTrue(nextPrompt.contains("ACTIVE_PLAN: [CONSERVE_DEFENSE"), "LLM prompt includes ACTIVE_PLAN");
         assertTrue(nextPrompt.contains("DONE_SO_FAR: Mel-Angel's Kiss"), "LLM prompt includes DONE_SO_FAR history");
-        assertTrue(nextPrompt.contains("\"lrigArts\":"), "Compact JSON includes remaining LRIG Deck ARTS");
+        assertTrue(nextPrompt.contains("LRIG_ARTS:") && nextPrompt.contains("Veggie Barrier"),
+                "Compact LLM prompt includes remaining LRIG Deck ARTS");
+        assertTrue(dangerBoard.toCompactJson().contains("\"lrigArts\":"), "Compact JSON includes remaining LRIG Deck ARTS");
 
         AiTurnLookahead.reset();
         System.out.println("[PASS] testTurnPlanAndTwoTurnLookahead");

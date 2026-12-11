@@ -44,12 +44,13 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
                     + "Respect WIXOSS rules: protect Ener for next LRIG Grow (up to Lv3), play draw/search before SIGNI, "
                     + "open lanes & banish threats, and conserve Ener/ARTS for Turn T+1 when low on Life. "
                     + "Follow ACTIVE_PLAN and DONE_SO_FAR for combo continuity, or pick a better stance from 2-TURN LOOKAHEAD. "
-                    + "Reply with ONLY compact JSON: {\"choice\": <index>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<short reason>\"}";
+                    + "Reply ONLY with compact JSON: {\"choice\": <index>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<max 8 words>\"}";
 
     public static final class LlmChoiceResult {
         public final int choiceIndex;
         public final AiTurnLookahead.StrategicStance stance;
         public final String plan;
+        public long latencyMs;
 
         public LlmChoiceResult(int choiceIndex, AiTurnLookahead.StrategicStance stance, String plan) {
             this.choiceIndex = choiceIndex;
@@ -135,7 +136,7 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
                 }
                 AiFreeAction chosen = legalActions.get(res.choiceIndex);
                 String stanceTag = (res.stance != null) ? (" [" + res.stance.name() + "]") : "";
-                System.out.println("[AI-LLM] Chose #" + res.choiceIndex + stanceTag + ": " + chosen.label);
+                System.out.println("[AI-LLM] Chose #" + res.choiceIndex + stanceTag + " (" + res.latencyMs + "ms): " + chosen.label);
                 return chosen;
             }
             return fallback.chooseFreeAction(state, legalActions);
@@ -193,6 +194,7 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
     // ==================== HTTP & Prompt Logic ====================
 
     private LlmChoiceResult queryStructuredChoice(String userPrompt, int optionCount) {
+        long startNs = System.nanoTime();
         try {
             String body = buildChatCompletionRequestJson(endpoint, model, SYSTEM_PROMPT, userPrompt);
             HttpRequest.Builder rb = HttpRequest.newBuilder()
@@ -211,6 +213,7 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             String content = extractAssistantContent(resp.body());
             LlmChoiceResult parsed = parseChoiceWithPlan(content, optionCount);
             if (parsed != null && parsed.choiceIndex >= 0) {
+                parsed.latencyMs = (System.nanoTime() - startNs) / 1_000_000L;
                 consecutiveFailures = 0;
                 cooldownUntilMs = 0L;
                 return parsed;
@@ -229,7 +232,7 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
                     "Reply ONLY JSON: {\"choice\":0}", "OPTIONS:\n0: READY");
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(endpoint))
-                    .timeout(Duration.ofMillis(Math.max(12000, timeoutMs)))
+                    .timeout(Duration.ofMillis(Math.max(25000, timeoutMs)))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(body))
                     .build();
@@ -325,20 +328,72 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
                 }
             }
         }
-        sb.append("STATE: ").append(state != null ? state.toCompactJson() : "{}").append("\nOPTIONS:\n");
+        if (state != null) {
+            appendCompactBoardLines(sb, state);
+        }
+        sb.append("OPTIONS:\n");
         for (int i = 0; i < legal.size(); i++) {
             AiFreeAction a = legal.get(i);
             sb.append(i).append(": ").append(a.kind.name()).append(" - ").append(a.label)
               .append(" (heuristic=").append(String.format("%.1f", a.heuristicScore)).append(")\n");
         }
-        sb.append("Reply ONLY JSON: {\"choice\": <number>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<brief>\"}");
+        sb.append("Reply ONLY JSON: {\"choice\": <index>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<max 8 words>\"}");
         return sb.toString();
+    }
+
+    private static void appendCompactBoardLines(StringBuilder sb, AiBoardSnapshot s) {
+        sb.append("OWN_BOARD: ");
+        appendLanesCompact(sb, s.ownLanes);
+        sb.append("\nOPP_BOARD: ");
+        appendLanesCompact(sb, s.oppLanes);
+        if (s.ownHandCards != null && !s.ownHandCards.isEmpty()) {
+            sb.append("\nHAND: ");
+            int limit = Math.min(8, s.ownHandCards.size());
+            for (int i = 0; i < limit; i++) {
+                AiCardOption hc = s.ownHandCards.get(i);
+                if (i > 0) sb.append(", ");
+                sb.append(hc.name);
+                if (hc.level > 0) sb.append("(Lv").append(hc.level).append(",").append((int) hc.power).append(hc.isServant ? ",GUARD" : "").append(")");
+                else if (hc.isServant) sb.append("(GUARD)");
+            }
+        }
+        if (s.ownLrigDeckArts != null && !s.ownLrigDeckArts.isEmpty()) {
+            sb.append("\nLRIG_ARTS: ");
+            int limit = Math.min(6, s.ownLrigDeckArts.size());
+            for (int i = 0; i < limit; i++) {
+                AiStateSerializer.LrigDeckArtsInfo art = s.ownLrigDeckArts.get(i);
+                if (i > 0) sb.append(", ");
+                sb.append(art.compactLabel);
+            }
+        }
+        sb.append("\n");
+    }
+
+    private static void appendLanesCompact(StringBuilder sb, List<AiStateSerializer.LaneSnapshot> lanes) {
+        if (lanes == null || lanes.isEmpty()) {
+            sb.append("empty");
+            return;
+        }
+        int shown = 0;
+        for (AiStateSerializer.LaneSnapshot ls : lanes) {
+            if (ls == null || !ls.occupied) continue;
+            if (shown > 0) sb.append("; ");
+            sb.append(ls.pos != null ? ls.pos.name() : "?").append("=").append(ls.name)
+              .append("(Lv").append(ls.level).append(",").append((int) ls.power)
+              .append(ls.downed ? ",DOWN" : ",UP");
+            if (ls.hasAssassin) sb.append(",ASSASSIN");
+            if (ls.hasLancer || ls.hasSLancer) sb.append(",LANCER");
+            if (ls.crushDamage >= 2) sb.append(",DC");
+            sb.append(")");
+            shown++;
+        }
+        if (shown == 0) sb.append("empty");
     }
 
     public static boolean isOllamaEndpoint(String endpointUrl) {
         if (endpointUrl == null) return false;
         String low = endpointUrl.trim().toLowerCase();
-        return low.contains(":11434") || low.contains("ollama");
+        return low.contains(":11434") || low.contains(":11435") || low.contains("ollama");
     }
 
     /**
@@ -383,12 +438,15 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
         StringBuilder sb = new StringBuilder(512);
         sb.append("{\"model\":\"").append(escapeJson(model)).append("\",")
           .append("\"temperature\":0.1,")
-          .append("\"max_tokens\":160,")
-          .append("\"response_format\":{\"type\":\"json_object\"},");
+          .append("\"max_tokens\":72,");
         if (isOllamaEndpoint(endpointUrl)) {
-            // Disable thinking chains (critical for qwen3:4b so max_tokens isn't consumed by <think>)
-            // and keep the model hot in GPU VRAM between player turns!
-            sb.append("\"think\":false,\"keep_alive\":\"15m\",");
+            // Strict GBNF json_schema guarantees small local models (qwen3:4b) output ONLY choice/stance/plan
+            // and never echo state fields; reasoning_effort="none" + think=false disables thinking chains
+            // across Ollama 0.40+ and older versions; keep_alive keeps the model hot in VRAM.
+            sb.append("\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"wixoss_move\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"choice\":{\"type\":\"integer\"},\"stance\":{\"type\":\"string\",\"enum\":[\"ALL_IN_LETHAL\",\"TEMPO_PRESSURE\",\"GROW_RAMP\",\"CONSERVE_DEFENSE\"]},\"plan\":{\"type\":\"string\"}},\"required\":[\"choice\",\"stance\",\"plan\"],\"additionalProperties\":false}}},")
+              .append("\"think\":false,\"reasoning_effort\":\"none\",\"keep_alive\":\"15m\",");
+        } else {
+            sb.append("\"response_format\":{\"type\":\"json_object\"},");
         }
         sb.append("\"messages\":[")
           .append("{\"role\":\"system\",\"content\":\"").append(escapeJson(systemPrompt)).append("\"},")

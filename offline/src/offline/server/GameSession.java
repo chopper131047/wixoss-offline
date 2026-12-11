@@ -508,6 +508,9 @@ public final class GameSession {
 
         // ActionGameEnd
         if ("ActionGameEnd".equals(actionName)) {
+            ActionMeta endMeta = actionMetas.get(orderId);
+            int winRole = (endMeta != null) ? endMeta.winner : -1;
+            System.out.println("[GameSession] Game ended at order=" + orderId + " winnerRole=" + winRole + " (reportedBy=" + role + ")");
             sendCached(role, "RQX", orderId, Arrays.asList(String.valueOf(orderId), "!1"));
             return;
         }
