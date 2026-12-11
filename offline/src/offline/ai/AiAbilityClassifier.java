@@ -72,6 +72,7 @@ public final class AiAbilityClassifier {
         public final boolean attachesAcce;
         public final boolean movesEnerToHand;
         public final boolean targetsThisSigniOnly;
+        public final boolean isHandCycleLoot;
 
         public final double maxTargetPower; // >0 if explicit "power N or less"
         public final double minTargetPower; // >0 if explicit "power N or more"
@@ -92,6 +93,7 @@ public final class AiAbilityClassifier {
                 boolean blocksDamageOrAttack, boolean healsOrAddsLife, boolean burnsOppEner,
                 boolean recoversTrash, boolean addsLimitUpper,
                 boolean attachesAcce, boolean movesEnerToHand, boolean targetsThisSigniOnly,
+                boolean isHandCycleLoot,
                 double maxTargetPower, double minTargetPower,
                 double powerBuffDelta, double powerMinusDelta, double lancerPowerCap) {
             this.rawDescription = rawDescription != null ? rawDescription : "";
@@ -126,6 +128,7 @@ public final class AiAbilityClassifier {
             this.attachesAcce = attachesAcce;
             this.movesEnerToHand = movesEnerToHand;
             this.targetsThisSigniOnly = targetsThisSigniOnly;
+            this.isHandCycleLoot = isHandCycleLoot;
             this.maxTargetPower = maxTargetPower;
             this.minTargetPower = minTargetPower;
             this.powerBuffDelta = powerBuffDelta;
@@ -254,9 +257,17 @@ public final class AiAbilityClassifier {
         boolean movesEnerToHand = (t.contains("from your ener zone") || t.contains("エナゾーンから"))
                 && (t.contains("to your hand") || t.contains("手札に加え"));
 
-        boolean draws = t.contains("draw") || t.contains("search your deck")
+        // 0-net-card hand cycling / loot (e.g. WX26-P1-075 Billy the Kid @A #C:
+        // "Discard up to 3 cards from your hand. Draw cards equal to the number of cards discarded this way.")
+        boolean isHandCycleLoot = (t.contains("discard") || t.contains("捨て") || t.contains("舍弃"))
+                && (t.contains("equal to the number of cards discarded")
+                || t.contains("捨てたカードの枚数に等しい")
+                || t.contains("舍弃的牌的张数相等")
+                || (t.contains("discard up to") && t.contains("draw") && !t.contains("plus 1") && !t.contains("draw 2") && !t.contains("draw 5")));
+
+        boolean draws = !isHandCycleLoot && (t.contains("draw") || t.contains("search your deck")
                 || t.contains("look at") || (!movesEnerToHand && (t.contains("to your hand") || t.contains("手札に加え") || t.contains("加入手牌")))
-                || t.contains("引く") || t.contains("カードを見る") || t.contains("抽");
+                || t.contains("引く") || t.contains("カードを見る") || t.contains("抽"));
 
         boolean attachesAcce = (t.contains("attach") && (t.contains("acce") || t.contains("craft")))
                 || t.contains("アクセ");
@@ -270,12 +281,15 @@ public final class AiAbilityClassifier {
         boolean deploys = t.contains("onto the field") || t.contains("put it onto")
                 || t.contains("put them onto") || t.contains("場に出す");
 
+        // NOTE: "can't attack" / "アタックできない" is strictly defensive (blocksDamageOrAttack),
+        // NOT blocker removal! Classifying it as removesOppSigni caused defensive ARTS like
+        // WX24-D2-08 Flaming Shield from Both Ends to fire during AI's OWN Attack-Pre!
         boolean removes = t.contains("banish") || t.contains("down it") || t.contains("down them")
                 || t.contains("freeze") || t.contains("power -") || t.contains("gets -")
                 || t.contains("return it to") || t.contains("return them to")
-                || t.contains("into the trash") || t.contains("can't attack") || t.contains("cannot attack")
+                || t.contains("into the trash")
                 || t.contains("バニッシュ") || t.contains("ダウン") || t.contains("凍結")
-                || t.contains("アタックできない") || t.contains("パワーを－") || t.contains("パワーを-");
+                || t.contains("パワーを－") || t.contains("パワーを-");
 
         boolean oppLrig = t.contains("opponent's lrig") || t.contains("opposing lrig")
                 || t.contains("lrig or signi") || t.contains("can't [[guard]]")
@@ -313,7 +327,7 @@ public final class AiAbilityClassifier {
                 draws, ramps, deploys, removes, oppLrig, buffs,
                 grantsLancer, grantsAssassin, grantsDoubleCrush,
                 blocks, heals, burnsEner, recoversTrash, limitUpper,
-                attachesAcce, movesEnerToHand, targetsThisSigniOnly,
+                attachesAcce, movesEnerToHand, targetsThisSigniOnly, isHandCycleLoot,
                 maxPwr, minPwr, plusDelta, minusDelta, lancerCap);
     }
 
@@ -432,6 +446,7 @@ public final class AiAbilityClassifier {
             else tags.add("Rem");
         }
         if (p.drawsOrSearches) tags.add("Draw");
+        if (p.isHandCycleLoot) tags.add("Cycle");
         if (p.addsLimitUpper) tags.add("LimitUp");
         if (p.deploysSigni) tags.add("Deploy");
         if (p.rampsEner) tags.add("Ener+");
@@ -464,6 +479,7 @@ public final class AiAbilityClassifier {
         if (p.blocksDamageOrAttack) tags.add("DefBlock");
         if (p.removesOppSigni) tags.add("Rem");
         if (p.drawsOrSearches) tags.add("Draw");
+        if (p.isHandCycleLoot) tags.add("Cycle");
         if (p.rampsEner) tags.add("Ener+");
         if (p.deploysSigni) tags.add("Deploy");
         if (p.attachesAcce) tags.add("Acce");

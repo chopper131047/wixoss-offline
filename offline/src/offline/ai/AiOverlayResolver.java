@@ -288,6 +288,7 @@ public final class AiOverlayResolver {
 
     private boolean handleYesNoWindow(OverlayWindowChoice w, AiBoardSnapshot state, String title, String desc) {
         String effectiveDesc = (desc != null && !desc.isEmpty()) ? desc : extractNodeText(w.getContentNode());
+        effectiveDesc = enrichWithResolvingAbilityDesc(effectiveDesc);
         PromptKind kind = (state != null && state.guardStep) ? PromptKind.GUARD_YES_NO : PromptKind.CHOICE_YES_NO;
         boolean costRed = (kind != PromptKind.GUARD_YES_NO) && looksLikeCostReductionPrompt(title, effectiveDesc, w.getAlias());
         AiPromptContext ctx = new AiPromptContext(kind, title, effectiveDesc, null, true, costRed);
@@ -859,10 +860,11 @@ public final class AiOverlayResolver {
             validOpts.add(AiStateSerializer.toCardOption(i, c3d, c3d.getCardIndex()));
         }
 
-        PromptKind kind = refinePromptKind(inferPromptKind(title, desc, PromptKind.TARGET_CARD), validOpts);
+        String enrichedDesc = enrichWithResolvingAbilityDesc(desc);
+        PromptKind kind = refinePromptKind(inferPromptKind(title, enrichedDesc, PromptKind.TARGET_CARD), validOpts);
         TargetHint liveHint = getActiveActionTargetHint();
-        TargetHint hint = (liveHint != null) ? liveHint : refineTargetHint(inferTargetHint(title, desc), title, desc, validOpts);
-        AiPromptContext ctx = new AiPromptContext(kind, title, desc, hint, minPicks == 0);
+        TargetHint hint = (liveHint != null) ? liveHint : refineTargetHint(inferTargetHint(title, enrichedDesc), title, enrichedDesc, validOpts);
+        AiPromptContext ctx = new AiPromptContext(kind, title, enrichedDesc, hint, minPicks == 0);
         List<Integer> chosen = adjustForChoiceLogic(
                 provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks),
                 validCards.size(), minPicks, maxPicks, choiceLogic);
@@ -1261,6 +1263,21 @@ public final class AiOverlayResolver {
         if (combined.contains("exceed")) return PromptKind.EXCEED;
         if (combined.contains("guard")) return PromptKind.GUARD_YES_NO;
         return fallback;
+    }
+
+    private static String enrichWithResolvingAbilityDesc(String desc) {
+        String base = desc != null ? desc : "";
+        try {
+            Ability ab = open.batoru.core.gameplay.EffectBucket.getCurrentResolvingAbility();
+            if (ab == null) ab = open.batoru.core.gameplay.EffectBucket.getLastAbility();
+            if (ab != null) {
+                String abDesc = AiAbilityClassifier.extractRawDescription(ab);
+                if (abDesc != null && !abDesc.isEmpty() && !base.contains(abDesc)) {
+                    return base.isEmpty() ? abDesc : (base + " | " + abDesc);
+                }
+            }
+        } catch (Exception ignored) {}
+        return base;
     }
 
     @SuppressWarnings("unchecked")

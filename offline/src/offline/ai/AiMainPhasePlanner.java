@@ -140,11 +140,15 @@ public final class AiMainPhasePlanner {
 
                 // Replacing an existing occupied lane costs a card + loses existing body
                 if (existing != null && existing.occupied) {
-                    double pwrGain = pwr - existing.power;
-                    if (pwrGain <= 1000 && lv <= existing.level && !enter && !assassin && !lancer && !doubleCrush) {
-                        total -= 45.0; // Discourage wasteful lateral replacement
+                    if (rep.isRise && existing.isRise && !existing.downed) {
+                        total -= 120.0; // NEVER Rise a Rise SIGNI onto an already-Risen upright SIGNI!
                     } else {
-                        total -= 18.0; // Replacement card cost
+                        double pwrGain = pwr - existing.power;
+                        if (pwrGain <= 1000 && lv <= existing.level && !enter && !assassin && !lancer && !doubleCrush) {
+                            total -= 45.0; // Discourage wasteful lateral replacement
+                        } else {
+                            total -= 18.0; // Replacement card cost
+                        }
                     }
                 }
                 // Enter ability value when newly played
@@ -302,6 +306,15 @@ public final class AiMainPhasePlanner {
                 }
             }
 
+            // Removal + Search ARTS (e.g. WX26-P1-037 Blazing Sword Heirloom: Banish <=10000 + Look 5 add 2 Valor):
+            // NEVER burn when opponent has 0 matching SIGNI to banish (or Turn 1 going first) unless hand is genuinely bricked!
+            // (Excludes deploy ARTS like Spiral Whip that cheat a free SIGNI onto an open lane.)
+            if (p.removesOppSigni && p.drawsOrSearches && !p.deploysSigni && countMatchingOppSigni(state, p) == 0) {
+                if (turn1First || !handBricked) {
+                    return -35.0;
+                }
+            }
+
             // Exchange Enhance / Draw Enhance (hand refresh + Limit Upper):
             // At Lv1 (Limit 2), Limit Upper isn't needed yet; hold until Lv2+ unless hand is bricked/low!
             if ((p.addsLimitUpper || p.drawsOrSearches) && !p.deploysSigni && !p.removesOppSigni) {
@@ -309,6 +322,25 @@ public final class AiMainPhasePlanner {
                     return -35.0;
                 }
             }
+        }
+
+        // 0-net-card hand cycling / rummage (e.g. WX26-P1-075 Billy the Kid @A #C: Discard up to 3, draw equal):
+        // Do NOT spend Coins/Ener/Down cycling while we STILL have playable SIGNI for empty lanes,
+        // or when hand has < 2 dead/duplicate cycleable cards!
+        if (p.isHandCycleLoot && !p.removesOppSigni && !p.deploysSigni && !p.rampsEner && !p.addsLimitUpper) {
+            int cycleable = AiBoardEvaluator.countCycleableHandCards(state);
+            int playableSigni = countPlayableHandSigni(state);
+            boolean handBricked = (playableSigni == 0 && emptyLanes > 0);
+            boolean hasPlayableForEmpty = (playableSigni > 0 && emptyLanes > 0);
+            boolean paidCycle = (p.coinCost > 0 || p.enerCost > 0 || p.hasDownCost);
+            if (!handBricked && (cycleable < 2 || (paidCycle && hasPlayableForEmpty))) {
+                return -40.0; // Play available SIGNI first; don't burn a Coin for 0-net cycling!
+            }
+            double cycleScore = (handBricked ? 44.0 : 26.0) + Math.min(18.0, cycleable * 6.0);
+            cycleScore -= p.enerCost * 9.0;
+            cycleScore -= p.coinCost * 6.0;
+            if (p.hasDownCost) cycleScore -= 16.0;
+            return cycleScore;
         }
 
         // Start at 0.0 (PASS baseline): an ability MUST yield genuine net value exceeding its cost!

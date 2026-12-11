@@ -125,6 +125,7 @@ public interface AiDecisionProvider {
         public final boolean hasLancer;
         public final boolean hasAssassin;
         public final boolean hasDoubleCrush;
+        public final boolean isRise;
         public final String abilitySummary;
 
         public AiCardOption(int index, Card3D card3D, CardIndex cardIndex, String name, String imageSet,
@@ -133,7 +134,7 @@ public interface AiDecisionProvider {
                             boolean hasLifeBurst, boolean isDowned) {
             this(index, card3D, cardIndex, name, imageSet, cardType, level, power, primaryColor,
                     isOwnCard, location, isServant, hasLifeBurst, isDowned,
-                    false, false, false, false, false, false, "");
+                    false, false, false, false, false, false, false, "");
         }
 
         public AiCardOption(int index, Card3D card3D, CardIndex cardIndex, String name, String imageSet,
@@ -143,6 +144,19 @@ public interface AiDecisionProvider {
                             boolean hasEnterAbility, boolean hasOnAttackAbility, boolean hasActionAbility,
                             boolean hasLancer, boolean hasAssassin, boolean hasDoubleCrush,
                             String abilitySummary) {
+            this(index, card3D, cardIndex, name, imageSet, cardType, level, power, primaryColor,
+                    isOwnCard, location, isServant, hasLifeBurst, isDowned,
+                    hasEnterAbility, hasOnAttackAbility, hasActionAbility,
+                    hasLancer, hasAssassin, hasDoubleCrush, false, abilitySummary);
+        }
+
+        public AiCardOption(int index, Card3D card3D, CardIndex cardIndex, String name, String imageSet,
+                            String cardType, int level, double power, String primaryColor,
+                            boolean isOwnCard, CardLocation location, boolean isServant,
+                            boolean hasLifeBurst, boolean isDowned,
+                            boolean hasEnterAbility, boolean hasOnAttackAbility, boolean hasActionAbility,
+                            boolean hasLancer, boolean hasAssassin, boolean hasDoubleCrush,
+                            boolean isRise, String abilitySummary) {
             this.index = index;
             this.card3D = card3D;
             this.cardIndex = cardIndex;
@@ -163,6 +177,7 @@ public interface AiDecisionProvider {
             this.hasLancer = hasLancer;
             this.hasAssassin = hasAssassin;
             this.hasDoubleCrush = hasDoubleCrush;
+            this.isRise = isRise;
             this.abilitySummary = abilitySummary != null ? abilitySummary : "";
         }
     }

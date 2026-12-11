@@ -261,6 +261,10 @@ public final class AiBoardEvaluator {
         if (ownLane == null || !ownLane.occupied) {
             score += 55.0;
         } else {
+            // NEVER Rise a Rise SIGNI on top of an already-Risen upright SIGNI!
+            if (signi.isRise && ownLane.isRise && !ownLane.downed) {
+                return -80.0;
+            }
             // Replacing an existing SIGNI: only do it if significantly stronger
             double powerGain = signi.power - ownLane.power;
             if (powerGain <= 1000 && signi.level <= ownLane.level) {
@@ -959,10 +963,47 @@ public final class AiBoardEvaluator {
     }
 
     /**
+     * Counts how many cards in hand are genuinely desirable to cycle away (dead/duplicate/off-curve).
+     * Used to gate 0-net-card rummage/loot abilities (e.g. WX26-P1-075 Billy the Kid @A #C) so AI
+     * never wastes Coins when its hand already has playable cards!
+     */
+    public static int countCycleableHandCards(AiBoardSnapshot state) {
+        if (state == null || state.ownHandCards == null || state.ownHandCards.isEmpty()) return 0;
+        int count = 0;
+        for (AiCardOption hc : state.ownHandCards) {
+            if (scoreHandCycleReturn(state, hc) > 10.0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Parses "power N or less" / "パワーN以下" / "力量N以下" cap from a lowercase ability description.
+     */
+    public static double parsePowerOrLess(String descLow) {
+        if (descLow == null || descLow.isEmpty()) return 0.0;
+        Matcher m = POWER_OR_LESS.matcher(descLow);
+        if (m.find()) {
+            try { return Double.parseDouble(m.group(1)); } catch (Exception ignored) {}
+        }
+        Pattern jpZh = Pattern.compile("(?:パワー|力量)\\s*(\\d{3,5})\\s*以下");
+        Matcher mj = jpZh.matcher(descLow);
+        if (mj.find()) {
+            try { return Double.parseDouble(mj.group(1)); } catch (Exception ignored) {}
+        }
+        return 0.0;
+    }
+
+    /**
      * Whether AI should Guard against an opponent's LRIG attack.
-     * Always Guards whenever a Guard card is available.
+     * Skips Guard when already protected from LRIG damage (e.g. Paul Bunyan LB, LRIG Barrier, active damage block)
+     * so AI NEVER throws away a precious Servant # Guard for nothing!
      */
     public static boolean shouldGuard(AiBoardSnapshot state, AiDifficulty diff) {
+        if (state != null && (state.ownLrigDamageProtected || state.activeDamageBlocksThisTurn > 0)) {
+            return false;
+        }
         return true;
     }
 

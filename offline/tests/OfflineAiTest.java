@@ -74,6 +74,7 @@ public final class OfflineAiTest {
         testLlmResponseParserAndFallback();
         testTurnPlanAndTwoTurnLookahead();
         testExchangeEnhanceGiganticSalvoAndSesameOil();
+        testRilTacticsAndLrigGuardProtection();
         testCompactJsonSerialization();
 
         System.out.println("============================================");
@@ -1075,5 +1076,109 @@ public final class OfflineAiTest {
 
         AiStateSerializer.resetDefenseTracking();
         System.out.println("[PASS] testExchangeEnhanceGiganticSalvoAndSesameOil");
+    }
+
+    private static void testRilTacticsAndLrigGuardProtection() {
+        HeuristicDecisionProvider hard = new HeuristicDecisionProvider(AiDifficulty.HARD);
+
+        // 1. WX26-P1-037 Blazing Sword Heirloom: hold when opponent has 0 matching <=10000 SIGNI & hand has playable cards!
+        AbilityProfile heirloom = AiAbilityClassifier.classifyText(
+                "Target 1 of your opponent's SIGNI with power 10000 or less, and banish it. Look at the top 5 cards of your deck. Reveal up to 2 <<Valor>> SIGNI from among them, add them to your hand.",
+                0, null, 0, 0, 0, false, false, false, true, false, false, true);
+        AiCardOption handLv1a = new AiCardOption(0, null, null, "Billy the Kid", "WX26-P1-075", "SIGNI",
+                1, 2000, "RED", true, CardLocation.HAND, false, false, false);
+        AiCardOption handLv1b = new AiCardOption(1, null, null, "Li Mu", "WX26-P1-081", "SIGNI",
+                1, 3000, "RED", true, CardLocation.HAND, false, false, false);
+        AiCardOption handServ = new AiCardOption(2, null, null, "Servant #", "WX26-P1-122", "SIGNI",
+                1, 3000, "COLORLESS", true, CardLocation.HAND, true, false, false);
+        List<AiCardOption> goodHand = Arrays.asList(handLv1a, handLv1b, handServ);
+        AiBoardSnapshot oppEmptyBoard = new AiBoardSnapshot(
+                3, GamePhase.MAIN, true, false, 2, 5.0, 0, "RED", false,
+                6, 6, 3, 5, 28, 28, 2, 2, new EnumMap<>(CardColor.class),
+                Collections.emptyList(), Collections.emptyList(),
+                1, 2, 2, 1, false, 2, new EnumMap<>(CardColor.class), 1, goodHand);
+        double heirloomEmpty = AiMainPhasePlanner.scoreMainPhaseAbility(oppEmptyBoard, heirloom, true, AiDifficulty.HARD);
+        assertTrue(heirloomEmpty < 0.0, "WX26-P1-037 Blazing Sword Heirloom held when opp has 0 SIGNI: " + heirloomEmpty);
+
+        AiBoardSnapshot oppHasTargetBoard = new AiBoardSnapshot(
+                3, GamePhase.MAIN, true, false, 2, 5.0, 0, "RED", false,
+                6, 6, 3, 5, 28, 28, 2, 2, new EnumMap<>(CardColor.class),
+                Collections.emptyList(),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp 8k", 2, 8000, false)),
+                1, 2, 2, 1, false, 2, new EnumMap<>(CardColor.class), 1, goodHand);
+        double heirloomWithTarget = AiMainPhasePlanner.scoreMainPhaseAbility(oppHasTargetBoard, heirloom, true, AiDifficulty.HARD);
+        assertTrue(heirloomWithTarget > 80.0, "WX26-P1-037 fires when opp has <=10000 SIGNI: " + heirloomWithTarget);
+
+        // 2. WX24-D2-08 Flaming Shield from Both Ends: NEVER fires in own ATTACK_PRE, still fires in opp ATTACK_DEF!
+        AbilityProfile flamingShield = AiAbilityClassifier.classifyText(
+                "Target up to 2 of your opponent's SIGNI with power 20000 or less, and until end of turn, they gain: Can't attack.",
+                3, null, 0, 0, 0, false, false, false, true, false, false, true);
+        assertTrue(!flamingShield.removesOppSigni, "WX24-D2-08 can't-attack is NOT classified as removesOppSigni");
+        assertTrue(flamingShield.blocksDamageOrAttack, "WX24-D2-08 IS classified as blocksDamageOrAttack");
+        AiBoardSnapshot ownAtkPre = makeBoard(3, 5, 3, 5,
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Sanayuki", 3, 13000, false)),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp 12k", 3, 12000, false)));
+        double shieldAtkPre = AiMainPhasePlanner.scoreAttackPreAbility(ownAtkPre, flamingShield, AiDifficulty.HARD);
+        assertTrue(shieldAtkPre < 0.0, "WX24-D2-08 NEVER fires during own ATTACK_PRE: " + shieldAtkPre);
+
+        AiBoardSnapshot oppAtkDef = new AiBoardSnapshot(
+                6, GamePhase.ATTACK_DEF, false, false, 3, 6.0, 0, "RED", false,
+                3, 4, 3, 4, 22, 22, 5, 4, new EnumMap<>(CardColor.class),
+                Collections.emptyList(),
+                Arrays.asList(
+                        new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Opp1", 3, 12000, false),
+                        new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp2", 3, 12000, false)));
+        double shieldDef = AiMainPhasePlanner.scoreDefenseAbility(oppAtkDef, flamingShield, AiDifficulty.HARD);
+        assertTrue(shieldDef > 20.0, "WX24-D2-08 still strongly fires during opp ATTACK_DEF against 2 open attackers: " + shieldDef);
+
+        // 3. Rise SIGNI NEVER Rises onto an already-Risen upright SIGNI!
+        AiBoardSnapshot riseBoard = makeBoard(3, 5, 5, 4,
+                Arrays.asList(
+                        new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Sanayuki", 3, 13000, false, false, false, false, false, true, 1, true),
+                        new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Arash", 2, 8000, false, false, false, false, false, false, 1, false)),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Opp", 2, 8000, false)));
+        AiCardOption secondRise = new AiCardOption(0, null, null, "Arthur", "WX26-P1-055", "SIGNI",
+                3, 12000, "RED", true, CardLocation.HAND, false, false, false,
+                false, false, false, false, false, false, true, "=R Put on 1 of your SIGNI");
+        double riseOnRiseScore = AiBoardEvaluator.scoreSigniPlay(riseBoard, secondRise, SIGNIZonePosition.LEFT, AiDifficulty.HARD);
+        double riseOnBaseScore = AiBoardEvaluator.scoreSigniPlay(riseBoard, secondRise, SIGNIZonePosition.CENTER, AiDifficulty.HARD);
+        assertTrue(riseOnRiseScore < 0.0, "Rise SIGNI refuses to Rise onto already-Risen upright Sanayuki: " + riseOnRiseScore);
+        assertTrue(riseOnBaseScore > 0.0, "Rise SIGNI happily Rises onto non-Rise base SIGNI Arash: " + riseOnBaseScore);
+
+        // 4. WX26-P1-075 Billy the Kid:
+        //    (a) @E [Discard 1 Valor]: Banish <=5000 -> skip YES/NO when opp has 0 SIGNI or only 12000 SIGNI!
+        AiPromptContext billyEnterCtx = new AiPromptContext(PromptKind.CHOICE_YES_NO, "Activate?",
+                "@E [Discard 1 <<Valor>> SIGNI]: Target 1 of your opponent's SIGNI with power 5000 or less, and banish it.", null, true);
+        assertTrue(!hard.chooseYesNo(oppEmptyBoard, billyEnterCtx), "Billy @E declines discard when opp has 0 SIGNI");
+        assertTrue(!hard.chooseYesNo(oppHasTargetBoard, billyEnterCtx), "Billy @E declines discard when opp only has 8000 SIGNI (>5000)");
+        AiBoardSnapshot opp3kBoard = makeBoard(1, 7, 7, 1, Collections.emptyList(),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Opp 3k", 1, 3000, false)));
+        assertTrue(hard.chooseYesNo(opp3kBoard, billyEnterCtx), "Billy @E accepts discard when opp has <=5000 SIGNI");
+
+        //    (b) @A $T1 #C: Discard up to 3, draw equal -> don't burn Coin when hand is already playable!
+        AbilityProfile billyAct = AiAbilityClassifier.classifyText(
+                "@A $T1 #C: Discard up to 3 cards from your hand. Draw cards equal to the number of cards discarded this way.",
+                0, null, 1, 0, 0, false, false, false, false, false, false, true);
+        assertTrue(billyAct.isHandCycleLoot && !billyAct.drawsOrSearches, "Billy @A classified as isHandCycleLoot (0-net cycle)");
+        double billyGoodHandScore = AiMainPhasePlanner.scoreMainPhaseAbility(oppEmptyBoard, billyAct, false, AiDifficulty.HARD);
+        assertTrue(billyGoodHandScore < 0.0, "Billy @A skips spending 1 Coin when hand already has playable cards: " + billyGoodHandScore);
+
+        // 5. Skip Guard when already protected from LRIG damage (e.g. Paul Bunyan LB / LRIG Barrier / active damage block)!
+        AiBoardSnapshot protectedGuardBoard = new AiBoardSnapshot(
+                5, GamePhase.ATTACK_LRIG, false, true, 3, 6.0, 0, "RED", false,
+                3, 4, 4, 4, 24, 24, 3, 3, new EnumMap<>(CardColor.class),
+                Collections.emptyList(), Collections.emptyList(),
+                1, 4, 4, 3, false, 0, new EnumMap<>(CardColor.class), 2, goodHand,
+                0, 0, Collections.emptyList(), 0, 0, "", true);
+        assertTrue(!AiBoardEvaluator.shouldGuard(protectedGuardBoard, AiDifficulty.HARD),
+                "shouldGuard returns FALSE when ownLrigDamageProtected=true (Paul Bunyan LB / LRIG Barrier)");
+        assertTrue(!hard.chooseYesNo(protectedGuardBoard, new AiPromptContext(PromptKind.GUARD_YES_NO, "Guard?", "", null, true)),
+                "GUARD_YES_NO declines Guard when LRIG damage is already prevented");
+        assertEquals(-1, hard.chooseCostIndex(protectedGuardBoard, new AiPromptContext(PromptKind.GUARD_COST, "Guard", "", null, true),
+                Collections.singletonList(0), true), "GUARD_COST skips Guard when LRIG damage is already prevented");
+        assertEquals(0, hard.chooseCardIndices(protectedGuardBoard, new AiPromptContext(PromptKind.GUARD_YES_NO, "Guard", "", null, true),
+                Collections.singletonList(handServ), 0, 1).size(), "CardPicker Guard skips picking Servant when LRIG protected");
+
+        System.out.println("[PASS] testRilTacticsAndLrigGuardProtection");
     }
 }

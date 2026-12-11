@@ -17,6 +17,11 @@ import open.batoru.core.gameplay.GameConst.GamePhase;
 import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
 import open.batoru.core.gameplay.GameRules;
 import open.batoru.core.gameplay.actions.ActionManualGrow;
+import open.batoru.core.gameplay.actions.override.OverrideAction;
+import open.batoru.core.gameplay.actions.override.OverrideResult;
+import open.batoru.core.gameplay.rulechecks.RuleCheck.RuleCheckState;
+import open.batoru.core.gameplay.rulechecks.card.CardRuleCheckRegistry.CardRuleCheckType;
+import open.batoru.core.gameplay.rulechecks.player.PlayerRuleCheckRegistry.PlayerRuleCheckType;
 import open.batoru.data.Card;
 import open.batoru.data.CardConst.CardColor;
 import open.batoru.data.CardConst.CardType;
@@ -26,15 +31,18 @@ import open.batoru.data.ability.Ability;
 import open.batoru.data.ability.AbilityCostList;
 import open.batoru.data.ability.ActionAbility;
 import open.batoru.data.ability.AutoAbility;
+import open.batoru.data.ability.CardAbilities;
 import open.batoru.data.ability.EnterAbility;
 import open.batoru.data.ability.cost.AbilityCost;
 import open.batoru.data.ability.cost.EnerCost;
+import open.batoru.data.ability.events.EventDamage;
 import open.batoru.data.ability.stock.StockAbility;
 import open.batoru.data.ability.stock.StockAbilityAssassin;
 import open.batoru.data.ability.stock.StockAbilityDoubleCrush;
 import open.batoru.data.ability.stock.StockAbilityLancer;
 import open.batoru.data.ability.stock.StockAbilitySLancer;
 import open.batoru.data.ability.stock.StockAbilityTripleCrush;
+import open.batoru.data.ability.stock.StockPlayerAbilityLRIGBarrier;
 import open.batoru.game.GameField;
 import open.batoru.game.PlayerField;
 import open.batoru.game.ZoneSIGNI;
@@ -340,14 +348,22 @@ public final class AiStateSerializer {
         public final boolean hasAssassin;
         public final boolean hasOnAttackRemoval;
         public final int crushDamage;
+        public final boolean isRise;
 
         public LaneSnapshot(SIGNIZonePosition pos, boolean occupied, String name, int level, double power, boolean downed) {
-            this(pos, occupied, name, level, power, downed, false, false, false, false, false, 1);
+            this(pos, occupied, name, level, power, downed, false, false, false, false, false, 1, false);
         }
 
         public LaneSnapshot(SIGNIZonePosition pos, boolean occupied, String name, int level, double power, boolean downed,
                             boolean cantAttack, boolean hasLancer, boolean hasSLancer,
                             boolean hasAssassin, boolean hasOnAttackRemoval, int crushDamage) {
+            this(pos, occupied, name, level, power, downed, cantAttack, hasLancer, hasSLancer,
+                    hasAssassin, hasOnAttackRemoval, crushDamage, false);
+        }
+
+        public LaneSnapshot(SIGNIZonePosition pos, boolean occupied, String name, int level, double power, boolean downed,
+                            boolean cantAttack, boolean hasLancer, boolean hasSLancer,
+                            boolean hasAssassin, boolean hasOnAttackRemoval, int crushDamage, boolean isRise) {
             this.pos = pos;
             this.occupied = occupied;
             this.name = name != null ? name : "";
@@ -360,6 +376,7 @@ public final class AiStateSerializer {
             this.hasAssassin = hasAssassin;
             this.hasOnAttackRemoval = hasOnAttackRemoval;
             this.crushDamage = Math.max(1, crushDamage);
+            this.isRise = isRise;
         }
     }
 
@@ -404,6 +421,7 @@ public final class AiStateSerializer {
         public final int ownDefenseArtsRemaining;
         public final int cheapestDefenseArtsCost;
         public final String deckBlueprintSummary;
+        public final boolean ownLrigDamageProtected;
 
         public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
                                int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
@@ -487,6 +505,35 @@ public final class AiStateSerializer {
                                List<LrigDeckArtsInfo> ownLrigDeckArts,
                                int ownDefenseArtsRemaining, int cheapestDefenseArtsCost,
                                String deckBlueprintSummary) {
+            this(turnCount, phase, ownTurn, guardStep,
+                    ownLrigLevel, ownLrigLimit, ownSigniLimitUsed, ownLrigColor, ownLrigDowned,
+                    ownLifeCloth, oppLifeCloth, ownHandCount, oppHandCount,
+                    ownDeckCount, oppDeckCount, ownEnerTotal, oppEnerTotal,
+                    ownEnerByColor, ownLanes, oppLanes,
+                    ownServantsInHand, ownTrashCount, oppTrashCount, oppLrigLevel, oppLrigDowned,
+                    nextGrowEnerCost, nextGrowColorNeeds, ownRecollectCount, ownHandCards,
+                    activeDamageBlocksThisTurn, defenseArtsUsedThisTurn,
+                    ownLrigDeckArts, ownDefenseArtsRemaining, cheapestDefenseArtsCost,
+                    deckBlueprintSummary, false);
+        }
+
+        public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
+                               int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
+                               String ownLrigColor, boolean ownLrigDowned,
+                               int ownLifeCloth, int oppLifeCloth,
+                               int ownHandCount, int oppHandCount,
+                               int ownDeckCount, int oppDeckCount,
+                               int ownEnerTotal, int oppEnerTotal,
+                               Map<CardColor, Integer> ownEnerByColor,
+                               List<LaneSnapshot> ownLanes, List<LaneSnapshot> oppLanes,
+                               int ownServantsInHand, int ownTrashCount, int oppTrashCount,
+                               int oppLrigLevel, boolean oppLrigDowned,
+                               int nextGrowEnerCost, Map<CardColor, Integer> nextGrowColorNeeds,
+                               int ownRecollectCount, List<AiCardOption> ownHandCards,
+                               int activeDamageBlocksThisTurn, int defenseArtsUsedThisTurn,
+                               List<LrigDeckArtsInfo> ownLrigDeckArts,
+                               int ownDefenseArtsRemaining, int cheapestDefenseArtsCost,
+                               String deckBlueprintSummary, boolean ownLrigDamageProtected) {
             this.turnCount = turnCount;
             this.phase = phase;
             this.ownTurn = ownTurn;
@@ -522,6 +569,7 @@ public final class AiStateSerializer {
             this.ownDefenseArtsRemaining = Math.max(0, ownDefenseArtsRemaining);
             this.cheapestDefenseArtsCost = Math.max(0, cheapestDefenseArtsCost);
             this.deckBlueprintSummary = deckBlueprintSummary != null ? deckBlueprintSummary : "";
+            this.ownLrigDamageProtected = ownLrigDamageProtected;
         }
 
         public LaneSnapshot getOwnLane(SIGNIZonePosition pos) {
@@ -792,6 +840,8 @@ public final class AiStateSerializer {
 
             List<LaneSnapshot> ownLanes = readLanes(own, false);
             List<LaneSnapshot> oppLanes = readLanes(opp, true);
+            boolean lrigProtected = (!ownTurn || guardStep)
+                    && isOwnLrigDamageProtectedLive(game, rules, game.getPlayerRole(), opp);
 
             return new AiBoardSnapshot(turn, phase, ownTurn, guardStep,
                     ownLrigLv, ownLimit, limitUsed, ownColor, ownLrigDown,
@@ -800,7 +850,7 @@ public final class AiStateSerializer {
                     ownServants, ownTrash, oppTrash, oppLrigLv, oppLrigDown,
                     nextGrowCost, nextGrowColors, ownRecollect, handCards,
                     activeDamageBlocksThisTurn, defenseArtsUsedThisTurn,
-                    lrigDeckArts, defArtsRem, minDefCost, getDeckBlueprintSummary());
+                    lrigDeckArts, defArtsRem, minDefCost, getDeckBlueprintSummary(), lrigProtected);
         } catch (Exception e) {
             return emptySnapshot();
         }
@@ -854,8 +904,9 @@ public final class AiStateSerializer {
                     }
                 }
 
+                boolean isRise = looksLikeRiseCard(ci.getCardReference());
                 list.add(new LaneSnapshot(pos, true, name, lv, pwr, down,
-                        cantAttack, hasLancer, hasSLancer, hasAssassin, hasOnAttackRemoval, crushDamage));
+                        cantAttack, hasLancer, hasSLancer, hasAssassin, hasOnAttackRemoval, crushDamage, isRise));
             } else {
                 list.add(new LaneSnapshot(pos, false, "", 0, 0, false));
             }
@@ -935,9 +986,80 @@ public final class AiStateSerializer {
             summary = raw.length() > 140 ? raw.substring(0, 140) : raw;
         }
 
+        boolean isRise = looksLikeRiseCard(ref);
         return new AiDecisionProvider.AiCardOption(idx, c3d, ci, name, img, type, lv, pwr, color,
                 own, loc, isServant, hasLb, downed,
-                hasEnter, hasOnAtk, hasAct, hasLancer, hasAssassin, hasDoubleCrush, summary);
+                hasEnter, hasOnAtk, hasAct, hasLancer, hasAssassin, hasDoubleCrush, isRise, summary);
+    }
+
+    public static boolean looksLikeRiseCard(Card ref) {
+        if (ref == null || ref.getDescription() == null) return false;
+        String d = ref.getDescription();
+        return d.contains("=R ") || d.startsWith("=R") || d.contains("【ライズ】")
+                || d.toLowerCase().contains("[[rise]]");
+    }
+
+    /**
+     * Checks live Open!batoru rules to see if the AI player is currently protected from opponent LRIG damage
+     * (e.g. Paul Bunyan LB blockNextDamage(ofLRIG), StockPlayerAbilityLRIGBarrier, Prayer for Divine Blessings,
+     * CAN_BE_DAMAGED=BLOCK, or opp LRIG CAN_DEAL_DAMAGE=BLOCK) so AI NEVER wastes a Servant # Guard!
+     */
+    private static boolean isOwnLrigDamageProtectedLive(Game g, GameRules rules, GamePlayerRole myRole, PlayerField opp) {
+        if (g == null || rules == null || myRole == null) return false;
+        try {
+            // 1. Check active StockPlayerAbilityLRIGBarrier on own player
+            List<Ability> playerAbs = CardAbilities.getPlayerAbilities(myRole);
+            if (playerAbs != null) {
+                for (Ability ab : playerAbs) {
+                    if (ab != null && !ab.isDisabled()
+                            && ab.getSourceStockAbility() instanceof StockPlayerAbilityLRIGBarrier) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+
+        CardIndex oppLrigCi = null;
+        try {
+            if (opp != null && opp.getLRIGZone() != null && opp.getLRIGZone().getTopCard() != null) {
+                oppLrigCi = opp.getLRIGZone().getTopCard().getCardIndex();
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            // 2. Check active ACTION_OVERRIDE for EventDamage from opponent's LRIG (catches blockNextDamage(ofLRIG)!)
+            if (oppLrigCi != null) {
+                EventDamage probe = new EventDamage(myRole, oppLrigCi, null);
+                OverrideResult ov = OverrideAction.findActiveOverrideActions(myRole, null, probe);
+                if (ov != null && !ov.isEmpty()) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            // 3. Check CAN_BE_DAMAGED player rule check
+            Object dmgState = rules.getPlayerRuleChecks(myRole)
+                    .getRuleCheck(PlayerRuleCheckType.CAN_BE_DAMAGED)
+                    .check(myRole, oppLrigCi);
+            if (dmgState == RuleCheckState.BLOCK) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            // 4. Check opponent LRIG's CAN_DEAL_DAMAGE card rule check
+            if (oppLrigCi != null && oppLrigCi.getIndexedInstance() != null) {
+                Object dealState = oppLrigCi.getIndexedInstance().getRCRegistry()
+                        .getRuleCheck(CardRuleCheckType.CAN_DEAL_DAMAGE)
+                        .check(oppLrigCi, (Ability) null);
+                if (dealState == RuleCheckState.BLOCK) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+
+        return false;
     }
 
     private static boolean isOwnCardSafe(CardIndex ci) {

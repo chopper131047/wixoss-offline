@@ -68,10 +68,13 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
             int maxSafePull = (state.ownHandCount <= 1) ? effMax : Math.max(1, state.ownEnerTotal - keepEner);
             effMax = Math.min(effMax, maxSafePull);
         }
-        // Always Guard during Guard step (even if CardPicker has minPicks == 0)
-        if (((state != null && state.guardStep) || ctx.kind == PromptKind.GUARD_YES_NO)
-                && AiBoardEvaluator.shouldGuard(state, difficulty)) {
-            effMin = Math.max(effMin, Math.min(1, effMax));
+        // During Guard step: Guard when vulnerable, SKIP Guard when already protected from LRIG damage!
+        if ((state != null && state.guardStep) || ctx.kind == PromptKind.GUARD_YES_NO) {
+            if (AiBoardEvaluator.shouldGuard(state, difficulty)) {
+                effMin = Math.max(effMin, Math.min(1, effMax));
+            } else if (effMin == 0) {
+                return result; // Protected (Paul Bunyan LB / LRIG Barrier / Damage Block) -> keep Servant #!
+            }
         }
 
         // Iterative distinct-power selection for putting Trash SIGNI under our SIGNI (e.g. WX26-P1-105 Code Eat Sesame Oil):
@@ -108,11 +111,14 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
             return result;
         }
 
-        boolean isHandCycle = (ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.BOTTOM
+        boolean isHandCycle = ((ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.BOTTOM
                 || ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.TOP)
                 && !candidates.isEmpty()
-                && candidates.get(0).location == open.batoru.core.gameplay.GameConst.CardLocation.HAND;
-        double jitter = isHandCycle ? 3.0 : 15.0;
+                && candidates.get(0).location == open.batoru.core.gameplay.GameConst.CardLocation.HAND);
+        String ctxDescLow = ctx.description != null ? ctx.description.toLowerCase() : "";
+        boolean isRummageDiscard = (ctx.kind == PromptKind.DISCARD && effMin == 0
+                && (ctxDescLow.contains("draw") || ctxDescLow.contains("引く") || ctxDescLow.contains("抽")));
+        double jitter = (isHandCycle || isRummageDiscard) ? 3.0 : 15.0;
 
         List<ScoredIndex> scored = new ArrayList<>(candidates.size());
         for (AiCardOption c : candidates) {
@@ -125,7 +131,9 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                     s = AiBoardEvaluator.scoreEnerCharge(state, c);
                     break;
                 case DISCARD:
-                    s = AiBoardEvaluator.scoreDiscard(state, c);
+                    s = isRummageDiscard
+                            ? AiBoardEvaluator.scoreHandCycleReturn(state, c)
+                            : AiBoardEvaluator.scoreDiscard(state, c);
                     break;
                 default:
                     s = AiBoardEvaluator.scoreTargetCard(state, ctx, c, ctx.targetHint);
@@ -190,6 +198,31 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
         // Bug 2.2 fix: decline optional Bet / cost-reduction Yes/No when unreduced Ener is already payable
         if (AiBoardEvaluator.shouldSkipOptionalCostReduction(state, ctx, difficulty)) {
             return false;
+        }
+        // Skip optional removal-only Enter/Auto costs (e.g. WX26-P1-075 Billy the Kid @E [Discard 1 Valor]: Banish <=5000)
+        // when opponent has ZERO valid matching SIGNI on the field -> never discard / pay cost for nothing!
+        if (state != null && !descLow.isEmpty()) {
+            boolean mentionsBanishOpp = (descLow.contains("banish") || descLow.contains("バニッシュ") || descLow.contains("破坏"))
+                    && (descLow.contains("opponent") || descLow.contains("対戦相手") || descLow.contains("对手"));
+            boolean hasNonRemovalUpside = descLow.contains("draw") || descLow.contains("search")
+                    || descLow.contains("ener charge") || descLow.contains("to your hand")
+                    || descLow.contains("life cloth") || descLow.contains("引く") || descLow.contains("エナチャージ");
+            if (mentionsBanishOpp && !hasNonRemovalUpside) {
+                if (state.countOppSigni() == 0) {
+                    return false;
+                }
+                double cap = AiBoardEvaluator.parsePowerOrLess(descLow);
+                if (cap > 0) {
+                    boolean anyMatch = false;
+                    for (AiStateSerializer.LaneSnapshot l : state.oppLanes) {
+                        if (l.occupied && l.power <= cap) {
+                            anyMatch = true;
+                            break;
+                        }
+                    }
+                    if (!anyMatch) return false;
+                }
+            }
         }
         // Skip optional combat-only keyword buffs (e.g. Lancer on WX26-P1-099) on Turn 1 going first (no attack phase!)
         // or when opponent has no SIGNI matching the Lancer power cap
