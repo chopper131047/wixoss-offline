@@ -349,8 +349,11 @@ public final class GameSession {
             if (orderId > 0 && cid != 0) {
                 cardHintMetas.putIfAbsent(orderId, new CardHintMeta(cid, loc, owner));
                 // If opponent already sent RQ for this orderId (e.g. ActionPutInEner from LOOKED), resolve immediately!
-                WaitingRq waiting = waitingOpponentRqs.remove(orderId);
-                if (waiting != null) {
+                // NEVER resolve paired manual choice actions (e.g. ActionGrow, ActionEnerPay) via CARD_HINT —
+                // they MUST wait for the chooser's explicit choice packet (PAY/SELC/etc.) so paid costs are included.
+                WaitingRq waiting = waitingOpponentRqs.get(orderId);
+                if (waiting != null && !isPairedChoiceAction(waiting.actionName)) {
+                    waitingOpponentRqs.remove(orderId);
                     ActionMeta meta = actionMetas.get(orderId);
                     ResolvedSharedResult resolved = resolveAuthoritativeAction(orderId, waiting.actionName, waiting.requesterRole, meta);
                     if (resolved != null) {
@@ -754,17 +757,19 @@ public final class GameSession {
         }
 
         // 7. Hidden-zone CARD_HINT reported by the player who knew the card id (e.g. moving unrevealed LOOKED cards to ENER/TRASH/HAND)
-        CardHintMeta cardHint = cardHintMetas.get(orderId);
-        if (cardHint != null && cardHint.cid != 0) {
-            AuthoritativeGameState.CardRecord c = state.getCard(cardHint.cid);
-            if (c != null) {
-                // If requester already holds a dummy CardIndex (meta.loc non-empty), assignCardFromShortPacketData uses shortToken;
-                // otherwise getCardFromPacketData needs fullToken with the original hidden zone label!
-                String tok = (meta != null && !meta.loc.isEmpty())
-                        ? c.shortToken()
-                        : c.fullToken(!cardHint.loc.isEmpty() ? cardHint.loc : c.zone);
-                List<String> bothArgs = Arrays.asList(String.valueOf(orderId), tok);
-                return new ResolvedSharedResult(bothArgs, bothArgs);
+        if (!isPairedChoiceAction(actionName)) {
+            CardHintMeta cardHint = cardHintMetas.get(orderId);
+            if (cardHint != null && cardHint.cid != 0) {
+                AuthoritativeGameState.CardRecord c = state.getCard(cardHint.cid);
+                if (c != null) {
+                    // If requester already holds a dummy CardIndex (meta.loc non-empty), assignCardFromShortPacketData uses shortToken;
+                    // otherwise getCardFromPacketData needs fullToken with the original hidden zone label!
+                    String tok = (meta != null && !meta.loc.isEmpty())
+                            ? c.shortToken()
+                            : c.fullToken(!cardHint.loc.isEmpty() ? cardHint.loc : c.zone);
+                    List<String> bothArgs = Arrays.asList(String.valueOf(orderId), tok);
+                    return new ResolvedSharedResult(bothArgs, bothArgs);
+                }
             }
         }
 

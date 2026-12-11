@@ -230,7 +230,10 @@ public final class AiMainPhasePlanner {
 
         boolean turn1First = (state.turnCount <= 1 && state.ownTurn);
         int emptyLanes = Math.max(0, 3 - state.countOwnSigni());
-        boolean lethal = diff.useLethalAwareness && AiBoardEvaluator.isLethalWindow(state);
+        AiTurnLookahead.TurnPlan plan = AiTurnLookahead.getOrComputePlan(state, diff);
+        AiTurnLookahead.StrategicStance stance = (plan != null) ? plan.stance : null;
+        boolean lethal = (diff.useLethalAwareness && AiBoardEvaluator.isLethalWindow(state))
+                || stance == AiTurnLookahead.StrategicStance.ALL_IN_LETHAL;
 
         // Protect exact Ener needed for next Center LRIG Grow (and color needs) on NORMAL/HARD!
         int enerReserve = AiBoardEvaluator.calculateEnerReserve(state, diff);
@@ -391,6 +394,26 @@ public final class AiMainPhasePlanner {
         if (p.hasTrashCost) score -= 10.0;
         if (p.coinCost > 0) score -= p.coinCost * 5.0;
 
+        // 10. 2-Turn Lookahead Stance alignment (keeps all Main Phase clicks aligned with our Turn Plan!)
+        if (stance != null && score > -50.0) {
+            if (stance == AiTurnLookahead.StrategicStance.ALL_IN_LETHAL) {
+                if (p.removesOppSigni || p.grantsLancer || p.grantsAssassin || p.grantsDoubleCrush || p.disruptsOppLrig) {
+                    score += 32.0;
+                }
+            } else if (stance == AiTurnLookahead.StrategicStance.CONSERVE_DEFENSE) {
+                if (p.enerCost > 0 && !p.rampsEner && !p.healsOrAddsLife && !p.isAssistGrow) {
+                    score -= 22.0; // Conserve Ener for opponent's T+1 Defense Step!
+                }
+                if (p.rampsEner || p.healsOrAddsLife) {
+                    score += 18.0;
+                }
+            } else if (stance == AiTurnLookahead.StrategicStance.GROW_RAMP) {
+                if (p.drawsOrSearches || p.rampsEner) {
+                    score += 18.0;
+                }
+            }
+        }
+
         // If pure defensive block ARTS in Main Phase -> don't waste it!
         if (p.blocksDamageOrAttack && !p.isResourceOrInfo() && !p.removesOppSigni && !p.deploysSigni && !p.healsOrAddsLife) {
             return -60.0;
@@ -428,10 +451,16 @@ public final class AiMainPhasePlanner {
         if (p.hasRecollect && !p.recollectFulfilled && p.isRecollectOnly) return -100.0;
         if (p.blocksDamageOrAttack && !p.removesOppSigni && !p.buffsOwnSigni && !p.disruptsOppLrig) return -80.0;
 
-        boolean lethal = AiBoardEvaluator.isLethalWindow(state);
+        AiTurnLookahead.TurnPlan plan = AiTurnLookahead.getOrComputePlan(state, diff);
+        AiTurnLookahead.StrategicStance stance = (plan != null) ? plan.stance : null;
+        boolean lethal = AiBoardEvaluator.isLethalWindow(state)
+                || stance == AiTurnLookahead.StrategicStance.ALL_IN_LETHAL;
         int reserve = AiBoardEvaluator.calculateEnerReserve(state, diff);
         if (!lethal && (state.ownEnerTotal - p.enerCost) < reserve) {
             return -20.0;
+        }
+        if (stance == AiTurnLookahead.StrategicStance.CONSERVE_DEFENSE && !lethal && p.enerCost > 0) {
+            return -25.0; // Save Ener for opponent's T+1 Defense Step!
         }
 
         double score = -5.0;

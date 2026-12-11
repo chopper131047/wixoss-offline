@@ -1049,9 +1049,11 @@ public final class AiOverlayResolver {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private boolean handleZonePicker(ZonePicker picker, OverlayWindow w, AiBoardSnapshot state) {
         int minPicks = getPickerInt(picker, "minPicks", 1);
         int maxPicks = getPickerInt(picker, "maxPicks", 1);
+        PickValidator<FieldZone> validator = getField(picker, "validator", PickValidator.class);
         ConditionHandler<FieldZone> cond = picker.getCondition();
 
         List<FieldZone> allZones = collectAllSigniZones();
@@ -1059,6 +1061,13 @@ public final class AiOverlayResolver {
         List<AiZoneOption> validOpts = new ArrayList<>();
         for (FieldZone fz : allZones) {
             if (fz == null) continue;
+            if (validator != null) {
+                try {
+                    if (!validator.isPickValid(fz)) continue;
+                } catch (Exception e) {
+                    continue;
+                }
+            }
             if (cond != null) {
                 try {
                     if (!cond.isValid(Collections.singletonList(fz))) continue;
@@ -1097,14 +1106,26 @@ public final class AiOverlayResolver {
         }
 
         if (chosenZone != null) {
-            log("ZonePicker -> preferred lane " + pref);
+            log("ZonePicker (valid=" + validZones.size() + ") -> preferred lane " + pref);
             picker.pick(chosenZone);
         } else {
             AiPromptContext ctx = new AiPromptContext(PromptKind.TARGET_ZONE, "Zone", "", null, minPicks == 0);
             List<Integer> picks = provider.chooseZoneIndices(state, ctx, validOpts, minPicks, maxPicks);
+            log("ZonePicker (valid=" + validZones.size() + ", min=" + minPicks + ") -> picking " + picks.size());
             for (int idx : picks) {
+                if (isPickerLocked(picker)) break;
                 if (idx >= 0 && idx < validZones.size()) {
                     picker.pick(validZones.get(idx));
+                }
+            }
+        }
+
+        // Safety fallback: if validator/picker still needs more picks, pick remaining valid zones
+        if (!isPickerLocked(picker) && picker.getPickedCount() < minPicks) {
+            for (FieldZone fz : validZones) {
+                if (isPickerLocked(picker) || picker.getPickedCount() >= minPicks) break;
+                if (!picker.getPickedList().contains(fz)) {
+                    picker.pick(fz);
                 }
             }
         }

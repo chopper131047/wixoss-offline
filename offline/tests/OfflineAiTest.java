@@ -14,8 +14,13 @@ import offline.ai.AiMainPhasePlanner.LanePlan;
 import offline.ai.AiStateSerializer;
 import offline.ai.AiStateSerializer.AiBoardSnapshot;
 import offline.ai.AiStateSerializer.LaneSnapshot;
+import offline.ai.AiStateSerializer.LrigDeckArtsInfo;
+import offline.ai.AiTurnLookahead;
+import offline.ai.AiTurnLookahead.StrategicStance;
+import offline.ai.AiTurnLookahead.TurnPlan;
 import offline.ai.HeuristicDecisionProvider;
 import offline.ai.LlmDecisionProvider;
+import offline.ai.LlmDecisionProvider.LlmChoiceResult;
 import open.batoru.core.gameplay.GameConst.CardLocation;
 import open.batoru.core.gameplay.GameConst.GamePhase;
 import open.batoru.core.gameplay.GameConst.SIGNIZonePosition;
@@ -66,6 +71,7 @@ public final class OfflineAiTest {
         testSmartAcceCatalogAndTargetSelection();
         testSmartAttackOrdering();
         testLlmResponseParserAndFallback();
+        testTurnPlanAndTwoTurnLookahead();
         testCompactJsonSerialization();
 
         System.out.println("============================================");
@@ -854,6 +860,117 @@ public final class OfflineAiTest {
 
         List<Integer> multi = LlmDecisionProvider.parseMultiChoiceIndices("{\"choices\": [2, 0]}", 3, 1, 2);
         assertEquals(Arrays.asList(2, 0), multi, "Parses multi-choice JSON array");
+
+        // Verify Ollama payload disables thinking (for qwen3:4b), sets keep_alive=15m, and enforces JSON format
+        String ollamaBody = LlmDecisionProvider.buildChatCompletionRequestJson(
+                "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", "usr");
+        assertTrue(ollamaBody.contains("\"think\":false"), "Ollama request disables thinking mode for fast qwen3:4b turns");
+        assertTrue(ollamaBody.contains("\"keep_alive\":\"15m\""), "Ollama request keeps model hot in VRAM for 15m");
+        assertTrue(ollamaBody.contains("\"response_format\":{\"type\":\"json_object\"}"), "Request enforces JSON response_format");
+
+        // Verify Cloud OpenAI/Gemini payload omits Ollama-only keys
+        String cloudBody = LlmDecisionProvider.buildChatCompletionRequestJson(
+                "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", "sys", "usr");
+        assertTrue(!cloudBody.contains("\"think\""), "Cloud OpenAI request omits Ollama-only think flag");
+        assertTrue(!cloudBody.contains("\"keep_alive\""), "Cloud OpenAI request omits Ollama-only keep_alive flag");
+
+        // Verify /api/tags derivation & model list parsing
+        assertEquals("http://localhost:11434/api/tags",
+                LlmDecisionProvider.deriveOllamaTagsUrl("http://localhost:11434/v1/chat/completions"),
+                "Derives Ollama /api/tags URL cleanly");
+        List<String> tags = LlmDecisionProvider.parseOllamaTagsModels(
+                "{\"models\":[{\"name\":\"qwen3:4b\",\"size\":2600},{\"name\":\"qwen2.5:3b\",\"size\":1900}]}");
+        assertEquals(Arrays.asList("qwen3:4b", "qwen2.5:3b"), tags, "Parses installed Ollama models from /api/tags JSON");
+
+        // Verify tactical summary header in prompt
+        AiBoardSnapshot snap = makeBoard(3, 5, 4, 3, Collections.emptyList(), Collections.emptyList());
+        String prompt = LlmDecisionProvider.buildFreeActionPrompt(snap,
+                Collections.singletonList(AiFreeAction.pass("pass")));
+        assertTrue(prompt.contains("SUMMARY:") && prompt.contains("nextGrow="), "Prompt includes compact tactical summary header");
         System.out.println("[PASS] testLlmResponseParserAndFallback");
+    }
+
+    private static void testTurnPlanAndTwoTurnLookahead() {
+        AiTurnLookahead.reset();
+
+        // 1. ALL_IN_LETHAL: Opp Life = 2, Own 3 upright attackers facing open lanes + 4 Ener -> picks ALL_IN_LETHAL (reserve = 0)
+        List<LaneSnapshot> threeAttackers = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Atk1", 3, 12000, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Atk2", 3, 10000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Atk3", 2, 8000, false)
+        );
+        AiBoardSnapshot lethalBoard = new AiBoardSnapshot(8, GamePhase.MAIN, true, false,
+                3, 6.0, 6, "GREEN", false, 4, 2, 4, 2, 16, 16, 4, 3,
+                new EnumMap<>(CardColor.class), threeAttackers, Collections.emptyList());
+        TurnPlan lethalPlan = AiTurnLookahead.computeBestPlan(lethalBoard, AiDifficulty.HARD);
+        assertEquals(StrategicStance.ALL_IN_LETHAL, lethalPlan.stance,
+                "Low opp life (2) with 3 open attackers selects ALL_IN_LETHAL");
+        assertEquals(0, lethalPlan.targetEnerReserve, "ALL_IN_LETHAL relaxes Ener reserve to 0");
+
+        // 2. CONSERVE_DEFENSE: Own Life = 2, 0 Servants, Opp Lv3 with 3 attackers, We hold Veggie Barrier (2E)
+        List<LaneSnapshot> oppFull = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "OppA", 3, 12000, false, false, true, false, false, false, 1),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OppB", 3, 12000, false, false, false, false, true, false, 1),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "OppC", 3, 10000, false)
+        );
+        List<LrigDeckArtsInfo> defArtsList = Collections.singletonList(
+                new LrigDeckArtsInfo("Veggie Barrier", "ARTS", 2, true, "Veggie Barrier [ARTS, 2E: BlockDmg]"));
+        AiBoardSnapshot dangerBoard = new AiBoardSnapshot(8, GamePhase.MAIN, true, false,
+                3, 6.0, 3, "GREEN", false, 2, 5, 3, 4, 15, 15, 2, 4,
+                new EnumMap<>(CardColor.class),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OwnBlock", 3, 10000, false)),
+                oppFull, 0, 5, 5, 3, false, 0, new EnumMap<>(CardColor.class), 2, Collections.emptyList(),
+                0, 0, defArtsList, 1, 2, "LRIG=Mel-Angel's Kiss (5 ARTS/Piece); Guards=4; KeyMain: Code Order Omurice x4 Lv3(Rem)");
+        TurnPlan defPlan = AiTurnLookahead.computeBestPlan(dangerBoard, AiDifficulty.HARD);
+        assertEquals(StrategicStance.CONSERVE_DEFENSE, defPlan.stance,
+                "Low own life (2) vs heavy opp Lv3 threat with 2E Defense ARTS selects CONSERVE_DEFENSE");
+        assertTrue(defPlan.targetEnerReserve >= 2,
+                "CONSERVE_DEFENSE enforces >= 2E reserve to afford Veggie Barrier on T+1");
+
+        // 3. GROW_RAMP: Turn 3, Own Lv2 needing 2E for Lv3 Grow with exactly 2E and safe life (6)
+        AiBoardSnapshot growBoard = new AiBoardSnapshot(3, GamePhase.MAIN, true, false,
+                2, 5.0, 2, "GREEN", false, 6, 6, 3, 4, 24, 24, 2, 2,
+                new EnumMap<>(CardColor.class),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Mid", 2, 8000, false)),
+                Collections.singletonList(new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OppMid", 2, 8000, false)),
+                1, 1, 1, 2, false, 2, new EnumMap<>(CardColor.class), 0, Collections.emptyList());
+        TurnPlan growPlan = AiTurnLookahead.computeBestPlan(growBoard, AiDifficulty.HARD);
+        assertEquals(StrategicStance.GROW_RAMP, growPlan.stance,
+                "Pre-Lv3 with exact Grow Ener (2E) and safe Life selects GROW_RAMP");
+        assertTrue(growPlan.targetEnerReserve >= 2, "GROW_RAMP protects exact 2E needed for Lv3 Grow");
+
+        // 4. Compact action labels via AiAbilityClassifier.describeCompact
+        AbilityProfile artsProf = AiAbilityClassifier.classifyText(
+                "Draw 2 cards. Put 1 [[Limit Upper]] on your LRIG zone.",
+                0, null, 0, 0, 0, false, false, false, true, false, false, true);
+        String label = AiAbilityClassifier.describeCompact("Exchange Enhance", artsProf);
+        assertTrue(label.contains("Exchange Enhance") && label.contains("ARTS") && label.contains("0E")
+                && label.contains("Draw") && label.contains("LimitUp"),
+                "describeCompact builds clear card+cost+effect label: " + label);
+
+        // 5. LLM structured JSON parsing + Turn Plan Memory + Cross-Click Prompt continuity + Deck Blueprint
+        LlmChoiceResult parsed = LlmDecisionProvider.parseChoiceWithPlan(
+                "{\"choice\": 1, \"stance\": \"CONSERVE_DEFENSE\", \"plan\": \"save 2E for Veggie Barrier\"}", 3);
+        assertTrue(parsed != null && parsed.choiceIndex == 1
+                && parsed.stance == StrategicStance.CONSERVE_DEFENSE
+                && parsed.plan.contains("Veggie Barrier"),
+                "Parses structured {choice, stance, plan} JSON cleanly");
+
+        AiTurnLookahead.overrideActiveStance(dangerBoard, parsed.stance, parsed.plan, AiDifficulty.HARD, true);
+        AiTurnLookahead.recordActionTaken(dangerBoard.turnCount, dangerBoard.ownTurn, "Mel-Angel's Kiss [Act, 0E: Acce]");
+        assertEquals(2, AiBoardEvaluator.calculateEnerReserve(dangerBoard, AiDifficulty.HARD),
+                "AiBoardEvaluator.calculateEnerReserve respects active LLM TurnPlan reserve");
+
+        String nextPrompt = LlmDecisionProvider.buildFreeActionPrompt(dangerBoard,
+                Collections.singletonList(AiFreeAction.pass("pass")), AiDifficulty.HARD);
+        assertTrue(nextPrompt.contains("DECK_BLUEPRINT:") && nextPrompt.contains("Code Order Omurice"),
+                "LLM prompt includes fair DECK_BLUEPRINT summary");
+        assertTrue(nextPrompt.contains("2-TURN LOOKAHEAD:"), "LLM prompt includes 2-TURN LOOKAHEAD rollouts");
+        assertTrue(nextPrompt.contains("ACTIVE_PLAN: [CONSERVE_DEFENSE"), "LLM prompt includes ACTIVE_PLAN");
+        assertTrue(nextPrompt.contains("DONE_SO_FAR: Mel-Angel's Kiss"), "LLM prompt includes DONE_SO_FAR history");
+        assertTrue(nextPrompt.contains("\"lrigArts\":"), "Compact JSON includes remaining LRIG Deck ARTS");
+
+        AiTurnLookahead.reset();
+        System.out.println("[PASS] testTurnPlanAndTwoTurnLookahead");
     }
 }

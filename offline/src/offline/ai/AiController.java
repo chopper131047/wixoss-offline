@@ -8,6 +8,7 @@ import offline.common.OfflineConfig;
 import open.batoru.core.Game;
 import open.batoru.core.gameplay.ActionQueue;
 import open.batoru.core.gameplay.IdleStateCoordinator;
+import open.batoru.core.gameplay.RuleProcessing;
 import open.batoru.core.gameplay.control.PlayerControl;
 
 import java.lang.reflect.Field;
@@ -32,6 +33,8 @@ public final class AiController {
     private long lastActionTimeMs = 0L;
     private long lastDiagTimeMs = 0L;
     private int consecutiveStalls = 0;
+    private int lastStableProcessedOrder = -1;
+    private int stableIdleTicks = 0;
 
     private AiController(AiDifficulty difficulty, int delayMs) {
         this.difficulty = difficulty;
@@ -101,26 +104,41 @@ public final class AiController {
                 lastActionTimeMs = now;
                 lastDiagTimeMs = now;
                 consecutiveStalls = 0;
+                stableIdleTicks = 0;
                 return;
             }
 
             // 2. When PlayerControl is unlocked, NOT in a Guard step, IdleStateCoordinator has no active
-            //    callback locks (ActionPayCost/CostCallbackThread/EffectCallbackThread), effect chain is complete,
-            //    and ActionQueue has no queued/pending actions -> evaluate free actions (Main / Attack / Defense Cut-In).
-            //    This prevents racing PASS against 978. ActionEmpty (@CALL: GUARD) after opponent guards LRIG attack!
+            //    busyObjects OR pending onNextIdle handlers, RuleProcessing has no pending actions/handlers/costs,
+            //    effect chain is complete, ActionQueue is fully idle, AND the queue order has remained stable for
+            //    2 consecutive ticks -> evaluate free actions (Main / Attack / Defense Cut-In).
+            //    This prevents racing PASS/ATK against ActionDamage (after ActionAttackBattlePre), LifeBurst
+            //    RuleProcessing, or ActionEmpty (@CALL: GUARD)!
             ActionQueue aq = game.getActionQueue();
             boolean effectComplete = (game.getGameRules() == null
                     || game.getGameRules().getEffectProcessor() == null
                     || game.getGameRules().getEffectProcessor().isComplete());
             boolean idleCoordClear = isIdleCoordinatorClear(game);
+            boolean ruleProcClear = isRuleProcessingClear(game);
             boolean aqFullyIdle = aq != null && !aq.isBusy() && aq.getLastOrder() == aq.getLastProcessedOrder();
-            if (!pcLocked && !state.guardStep && effectComplete && idleCoordClear && aqFullyIdle) {
-                if (phaseStrategy.stepIdlePhase(state)) {
+            if (!pcLocked && !state.guardStep && effectComplete && idleCoordClear && ruleProcClear && aqFullyIdle) {
+                int curProcessed = aq.getLastProcessedOrder();
+                if (curProcessed == lastStableProcessedOrder) {
+                    stableIdleTicks++;
+                } else {
+                    lastStableProcessedOrder = curProcessed;
+                    stableIdleTicks = 1;
+                }
+                if (stableIdleTicks >= 2 && phaseStrategy.stepIdlePhase(state)) {
                     lastActionTimeMs = now;
                     lastDiagTimeMs = now;
                     consecutiveStalls = 0;
+                    stableIdleTicks = 0;
                     return;
                 }
+            } else {
+                stableIdleTicks = 0;
+                if (aq != null) lastStableProcessedOrder = aq.getLastProcessedOrder();
             }
             maybeLogStall(now, game, pc, pcLocked);
         } catch (Throwable t) {
@@ -159,11 +177,42 @@ public final class AiController {
         try {
             IdleStateCoordinator coord = game.getIdleStateCoordinator();
             if (coord == null) return true;
-            Field f = IdleStateCoordinator.class.getDeclaredField("busyObjects");
-            f.setAccessible(true);
-            Object v = f.get(coord);
-            if (v instanceof Collection) {
-                return ((Collection<?>) v).isEmpty();
+            Field fBusy = IdleStateCoordinator.class.getDeclaredField("busyObjects");
+            fBusy.setAccessible(true);
+            Object vBusy = fBusy.get(coord);
+            if (vBusy instanceof Collection && !((Collection<?>) vBusy).isEmpty()) {
+                return false;
+            }
+            Field fHandlers = IdleStateCoordinator.class.getDeclaredField("handlers");
+            fHandlers.setAccessible(true);
+            Object vHandlers = fHandlers.get(coord);
+            if (vHandlers instanceof Collection && !((Collection<?>) vHandlers).isEmpty()) {
+                return false;
+            }
+        } catch (Exception ignored) {}
+        return true;
+    }
+
+    private static boolean isRuleProcessingClear(Game game) {
+        try {
+            if (game.getGameRules() == null || game.getGameRules().getRuleProcessor() == null) return true;
+            RuleProcessing rp = game.getGameRules().getRuleProcessor();
+            Field fActions = RuleProcessing.class.getDeclaredField("ruleProcActions");
+            fActions.setAccessible(true);
+            Object vActions = fActions.get(rp);
+            if (vActions instanceof Collection && !((Collection<?>) vActions).isEmpty()) {
+                return false;
+            }
+            Field fHandlers = RuleProcessing.class.getDeclaredField("handlers");
+            fHandlers.setAccessible(true);
+            Object vHandlers = fHandlers.get(rp);
+            if (vHandlers instanceof Collection && !((Collection<?>) vHandlers).isEmpty()) {
+                return false;
+            }
+            Field fWait = RuleProcessing.class.getDeclaredField("waitingCosts");
+            fWait.setAccessible(true);
+            if (fWait.getInt(rp) > 0) {
+                return false;
             }
         } catch (Exception ignored) {}
         return true;

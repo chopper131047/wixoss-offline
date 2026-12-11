@@ -17,6 +17,7 @@ import open.batoru.data.ability.cost.EnerCost;
 import open.batoru.data.ability.cost.ExceedCost;
 import open.batoru.data.ability.cost.TrashCost;
 
+import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -404,6 +405,75 @@ public final class AiAbilityClassifier {
             }
         } catch (Exception ignored) {}
         return null;
+    }
+
+    /**
+     * Produces a concise, human- & LLM-readable action label (e.g. "Exchange Enhance [ARTS, 0E: Draw+LimitUp]").
+     */
+    public static String describeCompact(String cardName, AbilityProfile p) {
+        String name = (cardName != null && !cardName.trim().isEmpty()) ? cardName.trim() : "Card";
+        if (p == null) return name;
+
+        String kind = p.isAssistGrow ? "AssistGrow"
+                : (p.isArts ? "ARTS" : (p.isSpell ? "Spell" : "Act"));
+
+        StringBuilder cost = new StringBuilder();
+        cost.append(p.enerCost).append("E");
+        if (p.coinCost > 0) cost.append("+").append(p.coinCost).append("C");
+        if (p.discardCost > 0) cost.append("+Disc").append(p.discardCost);
+        if (p.exceedCost > 0) cost.append("+Ex").append(p.exceedCost);
+        if (p.hasDownCost) cost.append("+Down");
+
+        List<String> tags = new ArrayList<>();
+        if (p.blocksDamageOrAttack) tags.add("BlockDmg");
+        if (p.removesOppSigni) {
+            if (p.maxTargetPower > 0) tags.add("Rem<=" + (int) p.maxTargetPower);
+            else if (p.minTargetPower > 0) tags.add("Rem>=" + (int) p.minTargetPower);
+            else tags.add("Rem");
+        }
+        if (p.drawsOrSearches) tags.add("Draw");
+        if (p.addsLimitUpper) tags.add("LimitUp");
+        if (p.deploysSigni) tags.add("Deploy");
+        if (p.rampsEner) tags.add("Ener+");
+        if (p.movesEnerToHand && !p.drawsOrSearches) tags.add("Ener->Hand");
+        if (p.attachesAcce) tags.add("Acce");
+        if (p.recoversTrash) tags.add("Recover");
+        if (p.grantsLancer) tags.add(p.lancerPowerCap > 0 ? ("Lancer<=" + (int) p.lancerPowerCap) : "Lancer");
+        if (p.grantsAssassin) tags.add("Assassin");
+        if (p.grantsDoubleCrush) tags.add("2xCrush");
+        if (p.buffsOwnSigni && !p.grantsLancer && !p.grantsAssassin && !p.grantsDoubleCrush) {
+            tags.add(p.powerBuffDelta > 0 ? ("+" + (int) p.powerBuffDelta) : "Buff");
+        }
+        if (p.disruptsOppLrig) tags.add("StopLRIG");
+        if (p.healsOrAddsLife) tags.add("Heal");
+        if (p.burnsOppEner) tags.add("BurnE");
+        if (p.hasRecollect && !p.recollectFulfilled) tags.add("Recollect!");
+
+        String eff = tags.isEmpty() ? "Effect" : String.join("+", tags.subList(0, Math.min(3, tags.size())));
+        return name + " [" + kind + ", " + cost + ": " + eff + "]";
+    }
+
+    /**
+     * Compact role summary for Deck Blueprint entries (no full card text bloat).
+     */
+    public static String summarizeCardRole(String name, String type, int level, String desc) {
+        AbilityProfile p = classifyText(desc, 0, null, 0, 0, 0, false, false, false,
+                "ARTS".equalsIgnoreCase(type), "SPELL".equalsIgnoreCase(type), false, true);
+        List<String> tags = new ArrayList<>();
+        if (name != null && name.toLowerCase().contains("servant")) tags.add("Guard");
+        if (p.blocksDamageOrAttack) tags.add("DefBlock");
+        if (p.removesOppSigni) tags.add("Rem");
+        if (p.drawsOrSearches) tags.add("Draw");
+        if (p.rampsEner) tags.add("Ener+");
+        if (p.deploysSigni) tags.add("Deploy");
+        if (p.attachesAcce) tags.add("Acce");
+        if (p.addsLimitUpper) tags.add("LimitUp");
+        if (p.grantsLancer) tags.add("Lancer");
+        if (p.grantsAssassin) tags.add("Assassin");
+        if (p.grantsDoubleCrush) tags.add("2xCrush");
+        if (p.buffsOwnSigni && !p.grantsLancer && !p.grantsAssassin && !p.grantsDoubleCrush) tags.add("Buff");
+        if (p.recoversTrash) tags.add("Recover");
+        return tags.isEmpty() ? "" : String.join("/", tags.subList(0, Math.min(3, tags.size())));
     }
 
     private AiAbilityClassifier() {}

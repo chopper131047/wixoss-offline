@@ -33,6 +33,7 @@ public final class OfflineConfig {
     public static final String PROP_AI_DIFFICULTY = "openbatoru.offline.ai.difficulty"; // EASY, NORMAL, HARD
     public static final String PROP_AI_HIDE_WINDOW = "openbatoru.offline.ai.hideWindow";
     public static final String PROP_AI_DELAY_MS = "openbatoru.offline.ai.delayMs";
+    public static final String PROP_AI_DECK_PATH = "openbatoru.offline.ai.deckPath";
 
     // Phase 3: Hybrid LLM settings (OpenAI-compatible: Ollama Local / Gemini / OpenAI)
     public static final String PROP_LLM_ENDPOINT = "openbatoru.offline.ai.llm.endpoint";
@@ -41,7 +42,8 @@ public final class OfflineConfig {
     public static final String PROP_LLM_TIMEOUT_MS = "openbatoru.offline.ai.llm.timeoutMs";
 
     public static final String DEFAULT_LLM_ENDPOINT = "http://localhost:11434/v1/chat/completions";
-    public static final String DEFAULT_LLM_MODEL = "qwen2.5:7b";
+    public static final String DEFAULT_LLM_MODEL = "qwen3:4b";
+    public static final int DEFAULT_LLM_TIMEOUT_MS = 6000;
 
     public static boolean isOfflineEnabled() {
         return "true".equalsIgnoreCase(System.getProperty(PROP_ENABLED, "false"));
@@ -75,6 +77,11 @@ public final class OfflineConfig {
         }
     }
 
+    public static String getAiDeckPath() {
+        String v = System.getProperty(PROP_AI_DECK_PATH, "");
+        return v == null ? "" : v.trim();
+    }
+
     public static String getLlmEndpoint() {
         String v = System.getProperty(PROP_LLM_ENDPOINT, DEFAULT_LLM_ENDPOINT);
         return (v == null || v.trim().isEmpty()) ? DEFAULT_LLM_ENDPOINT : v.trim();
@@ -92,9 +99,10 @@ public final class OfflineConfig {
 
     public static int getLlmTimeoutMs() {
         try {
-            return Math.max(1000, Math.min(15000, Integer.parseInt(System.getProperty(PROP_LLM_TIMEOUT_MS, "4000"))));
+            return Math.max(1000, Math.min(20000,
+                    Integer.parseInt(System.getProperty(PROP_LLM_TIMEOUT_MS, String.valueOf(DEFAULT_LLM_TIMEOUT_MS)))));
         } catch (Exception e) {
-            return 4000;
+            return DEFAULT_LLM_TIMEOUT_MS;
         }
     }
 

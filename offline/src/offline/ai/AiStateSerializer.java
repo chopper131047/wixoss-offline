@@ -1,6 +1,9 @@
 package offline.ai;
 
+import offline.ai.AiAbilityClassifier.AbilityProfile;
 import offline.ai.AiDecisionProvider.AiCardOption;
+import offline.common.OfflineConfig;
+import offline.server.DeckFileLoader;
 import open.batoru.catalog.description.DescriptionParser;
 import open.batoru.core.Deck.DeckType;
 import open.batoru.core.Game;
@@ -16,6 +19,9 @@ import open.batoru.core.gameplay.GameRules;
 import open.batoru.core.gameplay.actions.ActionManualGrow;
 import open.batoru.data.Card;
 import open.batoru.data.CardConst.CardColor;
+import open.batoru.data.CardConst.CardType;
+import open.batoru.data.CardLoader;
+import open.batoru.data.ability.ARTSAbility;
 import open.batoru.data.ability.Ability;
 import open.batoru.data.ability.AbilityCostList;
 import open.batoru.data.ability.ActionAbility;
@@ -35,9 +41,12 @@ import open.batoru.game.ZoneSIGNI;
 import open.batoru.game._3d.Card3D;
 import open.batoru.ui.UI;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -79,6 +88,129 @@ public final class AiStateSerializer {
     }
 
     private static PendingAttachTarget pendingAttachTarget = null;
+
+    // Fair Deck Blueprint (loaded once per match from own decklist file — NEVER reads hidden main deck order!)
+    private static volatile boolean deckBlueprintAttempted = false;
+    private static volatile String cachedDeckBlueprintSummary = "";
+
+    public static final class LrigDeckArtsInfo {
+        public final String name;
+        public final String type;
+        public final int enerCost;
+        public final boolean isDefenseArts;
+        public final String compactLabel;
+
+        public LrigDeckArtsInfo(String name, String type, int enerCost, boolean isDefenseArts, String compactLabel) {
+            this.name = name != null ? name : "";
+            this.type = type != null ? type : "ARTS";
+            this.enerCost = Math.max(0, enerCost);
+            this.isDefenseArts = isDefenseArts;
+            this.compactLabel = compactLabel != null ? compactLabel : this.name;
+        }
+    }
+
+    public static synchronized void resetDeckBlueprintCache() {
+        deckBlueprintAttempted = false;
+        cachedDeckBlueprintSummary = "";
+    }
+
+    public static String getDeckBlueprintSummary() {
+        if (!deckBlueprintAttempted) {
+            deckBlueprintAttempted = true;
+            cachedDeckBlueprintSummary = buildDeckBlueprintFromConfig();
+        }
+        return cachedDeckBlueprintSummary;
+    }
+
+    /**
+     * Builds a compact (~80-110 token) fair Deck Blueprint from the AI's own decklist file.
+     * Knows ONLY what cards exist in the decklist and their counts (like a human player knowing their own deck),
+     * NEVER peeking at shuffled deck order or Life Cloth.
+     */
+    public static String buildDeckBlueprintFromCardSets(List<String> mainSets, List<String> lrigSets) {
+        if ((mainSets == null || mainSets.isEmpty()) && (lrigSets == null || lrigSets.isEmpty())) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(256);
+        // 1. Center Lv3 LRIG + LRIG Deck ARTS count
+        String bossLrig = "";
+        int artsCount = 0;
+        if (lrigSets != null) {
+            for (String img : lrigSets) {
+                Card c = CardLoader.getCardByImageSet(img);
+                if (c == null) continue;
+                if (c.getType() == CardType.LRIG && c.getLevel() >= 3) {
+                    bossLrig = c.getName();
+                } else if (c.getType() == CardType.ARTS || c.getType() == CardType.PIECE) {
+                    artsCount++;
+                }
+            }
+        }
+        if (!bossLrig.isEmpty()) {
+            sb.append("LRIG=").append(bossLrig).append(" (").append(artsCount).append(" ARTS/Piece); ");
+        }
+
+        // 2. Group Main Deck by card name: list Guards (Servants) + top Lv3 bosses / Spells (up to 6 key cards)
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, Card> refs = new LinkedHashMap<>();
+        int totalServants = 0;
+        if (mainSets != null) {
+            for (String img : mainSets) {
+                Card c = CardLoader.getCardByImageSet(img);
+                if (c == null) continue;
+                String name = c.getName() != null ? c.getName() : img;
+                if (name.toLowerCase().contains("servant")) {
+                    totalServants++;
+                    continue;
+                }
+                counts.merge(name, 1, Integer::sum);
+                refs.putIfAbsent(name, c);
+            }
+        }
+        if (totalServants > 0) {
+            sb.append("Guards=").append(totalServants).append("; ");
+        }
+        List<String> keyEntries = new ArrayList<>();
+        // Prioritize Lv3 SIGNI & Spells first, then Lv2 SIGNI with notable roles
+        for (int pass = 0; pass < 2 && keyEntries.size() < 6; pass++) {
+            for (Map.Entry<String, Integer> e : counts.entrySet()) {
+                if (keyEntries.size() >= 6) break;
+                Card c = refs.get(e.getKey());
+                if (c == null) continue;
+                boolean isBossOrSpell = (c.getType() == CardType.SPELL) || (c.getLevel() >= 3);
+                if ((pass == 0 && !isBossOrSpell) || (pass == 1 && (isBossOrSpell || c.getLevel() < 2))) continue;
+                String role = AiAbilityClassifier.summarizeCardRole(
+                        c.getName(), c.getType() != null ? c.getType().name() : "", c.getLevel(), c.getDescription());
+                if (pass == 1 && role.isEmpty()) continue;
+                String tag = c.getName() + " x" + e.getValue()
+                        + (c.getLevel() > 0 ? (" Lv" + c.getLevel()) : "")
+                        + (!role.isEmpty() ? ("(" + role + ")") : "");
+                keyEntries.add(tag);
+            }
+        }
+        if (!keyEntries.isEmpty()) {
+            sb.append("KeyMain: ").append(String.join(", ", keyEntries));
+        }
+        return sb.toString().trim();
+    }
+
+    private static String buildDeckBlueprintFromConfig() {
+        try {
+            String pathStr = OfflineConfig.getAiDeckPath();
+            if (pathStr == null || pathStr.isEmpty()) return "";
+            Path p = Path.of(pathStr);
+            if (!Files.exists(p)) return "";
+            DeckFileLoader.ParsedDeck parsed = DeckFileLoader.loadDeck(p);
+            if (parsed == null) return "";
+            String summary = buildDeckBlueprintFromCardSets(parsed.mainDeck, parsed.lrigDeck);
+            if (!summary.isEmpty()) {
+                System.out.println("[AI-DECK] Loaded fair Deck Blueprint: " + summary);
+            }
+            return summary;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
 
     public static synchronized void recordPendingAttachTarget(AiBoardSnapshot state, AiCardOption opt) {
         if (opt == null) return;
@@ -218,6 +350,10 @@ public final class AiStateSerializer {
         public final List<AiCardOption> ownHandCards;
         public final int activeDamageBlocksThisTurn;
         public final int defenseArtsUsedThisTurn;
+        public final List<LrigDeckArtsInfo> ownLrigDeckArts;
+        public final int ownDefenseArtsRemaining;
+        public final int cheapestDefenseArtsCost;
+        public final String deckBlueprintSummary;
 
         public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
                                int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
@@ -273,6 +409,34 @@ public final class AiStateSerializer {
                                int nextGrowEnerCost, Map<CardColor, Integer> nextGrowColorNeeds,
                                int ownRecollectCount, List<AiCardOption> ownHandCards,
                                int activeDamageBlocksThisTurn, int defenseArtsUsedThisTurn) {
+            this(turnCount, phase, ownTurn, guardStep,
+                    ownLrigLevel, ownLrigLimit, ownSigniLimitUsed, ownLrigColor, ownLrigDowned,
+                    ownLifeCloth, oppLifeCloth, ownHandCount, oppHandCount,
+                    ownDeckCount, oppDeckCount, ownEnerTotal, oppEnerTotal,
+                    ownEnerByColor, ownLanes, oppLanes,
+                    ownServantsInHand, ownTrashCount, oppTrashCount, oppLrigLevel, oppLrigDowned,
+                    nextGrowEnerCost, nextGrowColorNeeds, ownRecollectCount, ownHandCards,
+                    activeDamageBlocksThisTurn, defenseArtsUsedThisTurn,
+                    new ArrayList<>(), 0, 0, "");
+        }
+
+        public AiBoardSnapshot(int turnCount, GamePhase phase, boolean ownTurn, boolean guardStep,
+                               int ownLrigLevel, double ownLrigLimit, int ownSigniLimitUsed,
+                               String ownLrigColor, boolean ownLrigDowned,
+                               int ownLifeCloth, int oppLifeCloth,
+                               int ownHandCount, int oppHandCount,
+                               int ownDeckCount, int oppDeckCount,
+                               int ownEnerTotal, int oppEnerTotal,
+                               Map<CardColor, Integer> ownEnerByColor,
+                               List<LaneSnapshot> ownLanes, List<LaneSnapshot> oppLanes,
+                               int ownServantsInHand, int ownTrashCount, int oppTrashCount,
+                               int oppLrigLevel, boolean oppLrigDowned,
+                               int nextGrowEnerCost, Map<CardColor, Integer> nextGrowColorNeeds,
+                               int ownRecollectCount, List<AiCardOption> ownHandCards,
+                               int activeDamageBlocksThisTurn, int defenseArtsUsedThisTurn,
+                               List<LrigDeckArtsInfo> ownLrigDeckArts,
+                               int ownDefenseArtsRemaining, int cheapestDefenseArtsCost,
+                               String deckBlueprintSummary) {
             this.turnCount = turnCount;
             this.phase = phase;
             this.ownTurn = ownTurn;
@@ -304,6 +468,10 @@ public final class AiStateSerializer {
             this.ownHandCards = ownHandCards != null ? ownHandCards : new ArrayList<>();
             this.activeDamageBlocksThisTurn = Math.max(0, activeDamageBlocksThisTurn);
             this.defenseArtsUsedThisTurn = Math.max(0, defenseArtsUsedThisTurn);
+            this.ownLrigDeckArts = ownLrigDeckArts != null ? ownLrigDeckArts : new ArrayList<>();
+            this.ownDefenseArtsRemaining = Math.max(0, ownDefenseArtsRemaining);
+            this.cheapestDefenseArtsCost = Math.max(0, cheapestDefenseArtsCost);
+            this.deckBlueprintSummary = deckBlueprintSummary != null ? deckBlueprintSummary : "";
         }
 
         public LaneSnapshot getOwnLane(SIGNIZonePosition pos) {
@@ -362,8 +530,30 @@ public final class AiStateSerializer {
               .append(",\"recollect\":").append(ownRecollectCount)
               .append(",\"deck\":").append(ownDeckCount)
               .append(",\"trash\":").append(ownTrashCount)
-              .append(",\"lanes\":").append(lanesToJson(ownLanes))
-              .append("}");
+              .append(",\"defArts\":").append(ownDefenseArtsRemaining)
+              .append(",\"minDefCost\":").append(cheapestDefenseArtsCost)
+              .append(",\"lanes\":").append(lanesToJson(ownLanes));
+            if (!ownHandCards.isEmpty()) {
+                sb.append(",\"handCards\":[");
+                int maxH = Math.min(8, ownHandCards.size());
+                for (int i = 0; i < maxH; i++) {
+                    if (i > 0) sb.append(",");
+                    AiCardOption hc = ownHandCards.get(i);
+                    String tag = hc.name + (hc.isServant ? "(Guard)" : (hc.level > 0 ? (" Lv" + hc.level) : ""));
+                    sb.append("\"").append(escapeJson(tag)).append("\"");
+                }
+                sb.append("]");
+            }
+            if (!ownLrigDeckArts.isEmpty()) {
+                sb.append(",\"lrigArts\":[");
+                int maxA = Math.min(6, ownLrigDeckArts.size());
+                for (int i = 0; i < maxA; i++) {
+                    if (i > 0) sb.append(",");
+                    sb.append("\"").append(escapeJson(ownLrigDeckArts.get(i).compactLabel)).append("\"");
+                }
+                sb.append("]");
+            }
+            sb.append("}");
             sb.append(",\"opp\":{\"lrigLv\":").append(oppLrigLevel)
               .append(",\"lrigDown\":").append(oppLrigDowned)
               .append(",\"life\":").append(oppLifeCloth)
@@ -511,6 +701,45 @@ public final class AiStateSerializer {
             }
             int limitUsed = own.getSIGNILimitSum();
 
+            List<LrigDeckArtsInfo> lrigDeckArts = new ArrayList<>();
+            int defArtsRem = 0;
+            int minDefCost = Integer.MAX_VALUE;
+            if (own.getDeckZone(DeckType.LRIG) != null) {
+                for (Card3D c3d : own.getDeckZone(DeckType.LRIG).getZoneCardList()) {
+                    if (c3d == null || c3d.getCardIndex() == null) continue;
+                    CardIndex ci = c3d.getCardIndex();
+                    Card ref = ci.getCardReference();
+                    if (ref == null) continue;
+                    CardType ct = ref.getType();
+                    if (ct != CardType.ARTS && ct != CardType.PIECE && ct != CardType.LRIG_ASSIST) continue;
+
+                    Ability primaryAb = null;
+                    if (ci.getIndexedInstance() != null && ci.getIndexedInstance().getAbilityList() != null) {
+                        for (Ability ab : ci.getIndexedInstance().getAbilityList()) {
+                            if (ab instanceof ARTSAbility) {
+                                primaryAb = ab;
+                                break;
+                            }
+                            if (primaryAb == null && ab != null) primaryAb = ab;
+                        }
+                    }
+                    AbilityProfile prof = (primaryAb != null)
+                            ? AiAbilityClassifier.classify(primaryAb)
+                            : AiAbilityClassifier.classifyText(ref.getDescription(), 0, null, 0, 0, 0,
+                                    false, false, ct == CardType.LRIG_ASSIST, ct == CardType.ARTS, false, false, true);
+                    String descLow = ref.getDescription() != null ? ref.getDescription().toLowerCase() : "";
+                    boolean isAttackTiming = descLow.contains("attack phase") || descLow.contains("アタックフェイズ") || descLow.contains("攻击阶段");
+                    boolean isDef = prof.blocksDamageOrAttack || (isAttackTiming && (prof.removesOppSigni || prof.disruptsOppLrig));
+                    if (isDef) {
+                        defArtsRem++;
+                        if (prof.enerCost < minDefCost) minDefCost = prof.enerCost;
+                    }
+                    String compact = AiAbilityClassifier.describeCompact(ref.getName(), prof);
+                    lrigDeckArts.add(new LrigDeckArtsInfo(ref.getName(), ct.name(), prof.enerCost, isDef, compact));
+                }
+            }
+            if (minDefCost == Integer.MAX_VALUE) minDefCost = 0;
+
             List<LaneSnapshot> ownLanes = readLanes(own, false);
             List<LaneSnapshot> oppLanes = readLanes(opp, true);
 
@@ -520,7 +749,8 @@ public final class AiStateSerializer {
                     ownEner, oppEner, enerMap, ownLanes, oppLanes,
                     ownServants, ownTrash, oppTrash, oppLrigLv, oppLrigDown,
                     nextGrowCost, nextGrowColors, ownRecollect, handCards,
-                    activeDamageBlocksThisTurn, defenseArtsUsedThisTurn);
+                    activeDamageBlocksThisTurn, defenseArtsUsedThisTurn,
+                    lrigDeckArts, defArtsRem, minDefCost, getDeckBlueprintSummary());
         } catch (Exception e) {
             return emptySnapshot();
         }

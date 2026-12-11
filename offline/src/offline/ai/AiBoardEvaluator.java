@@ -855,6 +855,10 @@ public final class AiBoardEvaluator {
      */
     public static int calculateEnerReserve(AiBoardSnapshot state, AiDifficulty diff) {
         if (state == null) return 0;
+        AiTurnLookahead.TurnPlan plan = AiTurnLookahead.getActivePlan(state);
+        if (plan != null && plan.stance == AiTurnLookahead.StrategicStance.ALL_IN_LETHAL) {
+            return 0; // Active 2-Turn Lookahead plan says push for lethal!
+        }
         if (diff.useLethalAwareness && isLethalWindow(state)) {
             return 0; // All-in for lethal!
         }
@@ -864,6 +868,9 @@ public final class AiBoardEvaluator {
         }
         if (state.ownLifeCloth <= 2 && diff != AiDifficulty.EASY) {
             reserve = Math.max(reserve, 2);
+        }
+        if (plan != null && diff != AiDifficulty.EASY) {
+            reserve = Math.max(reserve, plan.targetEnerReserve);
         }
         return reserve;
     }

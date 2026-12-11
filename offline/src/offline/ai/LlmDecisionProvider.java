@@ -31,16 +31,34 @@ import java.util.regex.Pattern;
 public final class LlmDecisionProvider implements AiDecisionProvider {
 
     private static final Pattern CHOICE_INT_PATTERN = Pattern.compile("\"choice\"\\s*:\\s*(-?\\d+)");
+    private static final Pattern STANCE_STR_PATTERN = Pattern.compile("\"stance\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern PLAN_STR_PATTERN = Pattern.compile("\"plan\"\\s*:\\s*\"([^\"]+)\"");
     private static final Pattern CHOICES_ARR_PATTERN = Pattern.compile("\"choices\"\\s*:\\s*\\[([^\\]]*)\\]");
     private static final Pattern ANY_INT_PATTERN = Pattern.compile("-?\\d+");
     private static final Pattern THINK_BLOCK_PATTERN = Pattern.compile("<think>[\\s\\S]*?</think>", Pattern.CASE_INSENSITIVE);
+    private static final Pattern OLLAMA_TAG_NAME_PATTERN = Pattern.compile("\"name\"\\s*:\\s*\"([^\"]+)\"");
+    private static final long FAILURE_COOLDOWN_MS = 20_000L;
 
     private static final String SYSTEM_PROMPT =
-            "You are a competitive WIXOSS TCG AI. Pick the winning action from the numbered options. "
+            "You are a competitive WIXOSS TCG AI using 2-Turn Lookahead (Turn T offense + Turn T+1 survival). "
                     + "Respect WIXOSS rules: protect Ener for next LRIG Grow (up to Lv3), play draw/search before SIGNI, "
-                    + "open lanes & banish threats, and conserve defensive ARTS for lethal/heavy damage. "
-                    + "Reply with ONLY compact JSON: {\"choice\": <index>} with no extra text.";
+                    + "open lanes & banish threats, and conserve Ener/ARTS for Turn T+1 when low on Life. "
+                    + "Follow ACTIVE_PLAN and DONE_SO_FAR for combo continuity, or pick a better stance from 2-TURN LOOKAHEAD. "
+                    + "Reply with ONLY compact JSON: {\"choice\": <index>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<short reason>\"}";
 
+    public static final class LlmChoiceResult {
+        public final int choiceIndex;
+        public final AiTurnLookahead.StrategicStance stance;
+        public final String plan;
+
+        public LlmChoiceResult(int choiceIndex, AiTurnLookahead.StrategicStance stance, String plan) {
+            this.choiceIndex = choiceIndex;
+            this.stance = stance;
+            this.plan = plan != null ? plan : "";
+        }
+    }
+
+    private final AiDifficulty difficulty;
     private final HeuristicDecisionProvider fallback;
     private final String endpoint;
     private final String model;
@@ -51,9 +69,10 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
 
     // Single-slot async request state (accessed on JavaFX thread)
     private String pendingKey = null;
-    private CompletableFuture<Integer> pendingFuture = null;
+    private CompletableFuture<LlmChoiceResult> pendingFuture = null;
     private long lastErrorLogMs = 0L;
     private int consecutiveFailures = 0;
+    private long cooldownUntilMs = 0L;
 
     public LlmDecisionProvider(AiDifficulty difficulty) {
         this(difficulty,
@@ -64,19 +83,24 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
     }
 
     public LlmDecisionProvider(AiDifficulty difficulty, String endpoint, String model, String apiKey, int timeoutMs) {
-        this.fallback = new HeuristicDecisionProvider(difficulty);
+        this.difficulty = difficulty != null ? difficulty : AiDifficulty.NORMAL;
+        this.fallback = new HeuristicDecisionProvider(this.difficulty);
         this.endpoint = (endpoint != null && !endpoint.trim().isEmpty()) ? endpoint.trim() : OfflineConfig.DEFAULT_LLM_ENDPOINT;
         this.model = (model != null && !model.trim().isEmpty()) ? model.trim() : OfflineConfig.DEFAULT_LLM_MODEL;
         this.apiKey = apiKey != null ? apiKey.trim() : "";
-        this.timeoutMs = Math.max(1000, Math.min(15000, timeoutMs));
+        this.timeoutMs = Math.max(1000, Math.min(20000, timeoutMs));
         this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofMillis(Math.min(2500, this.timeoutMs)))
+                .connectTimeout(Duration.ofMillis(Math.min(3000, this.timeoutMs)))
                 .build();
         this.executor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "OpenBatoru-LLM-Worker");
             t.setDaemon(true);
             return t;
         });
+        // Non-blocking warm-up for local Ollama so the model is already loaded into VRAM before Turn 1 Main Phase
+        if (isOllamaEndpoint(this.endpoint)) {
+            this.executor.submit(this::preWarmLocalOllama);
+        }
     }
 
     public void shutdown() {
@@ -88,8 +112,8 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
         if (legalActions == null || legalActions.isEmpty()) {
             return AiFreeAction.pass("no legal actions");
         }
-        // Fast path: 1 option, SIGNI/LRIG attack step, or cooldown after repeated failures -> use Heuristic directly
-        if (legalActions.size() <= 1 || isSimpleAttackStep(legalActions) || consecutiveFailures >= 5) {
+        // Fast path: 1 option, SIGNI/LRIG attack step, or temporary cooldown after repeated failures -> use Heuristic directly
+        if (legalActions.size() <= 1 || isSimpleAttackStep(legalActions) || isInFailureCooldown()) {
             return fallback.chooseFreeAction(state, legalActions);
         }
 
@@ -99,25 +123,29 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             if (!pendingFuture.isDone()) {
                 return AiFreeAction.waitAsync();
             }
-            int idx = -1;
+            LlmChoiceResult res = null;
             try {
-                idx = pendingFuture.getNow(-1);
+                res = pendingFuture.getNow(null);
             } catch (Exception ignored) {}
             pendingKey = null;
             pendingFuture = null;
-            if (idx >= 0 && idx < legalActions.size()) {
-                AiFreeAction chosen = legalActions.get(idx);
-                System.out.println("[AI-LLM] Chose #" + idx + ": " + chosen.label);
+            if (res != null && res.choiceIndex >= 0 && res.choiceIndex < legalActions.size()) {
+                if (res.stance != null) {
+                    AiTurnLookahead.overrideActiveStance(state, res.stance, res.plan, difficulty, true);
+                }
+                AiFreeAction chosen = legalActions.get(res.choiceIndex);
+                String stanceTag = (res.stance != null) ? (" [" + res.stance.name() + "]") : "";
+                System.out.println("[AI-LLM] Chose #" + res.choiceIndex + stanceTag + ": " + chosen.label);
                 return chosen;
             }
             return fallback.chooseFreeAction(state, legalActions);
         }
 
         // Start a fresh async LLM query on worker thread without blocking JavaFX
-        String userPrompt = buildFreeActionPrompt(state, legalActions);
+        String userPrompt = buildFreeActionPrompt(state, legalActions, difficulty);
         int optionCount = legalActions.size();
         pendingKey = key;
-        pendingFuture = CompletableFuture.supplyAsync(() -> querySingleChoice(userPrompt, optionCount), executor);
+        pendingFuture = CompletableFuture.supplyAsync(() -> queryStructuredChoice(userPrompt, optionCount), executor);
         return AiFreeAction.waitAsync();
     }
 
@@ -164,9 +192,9 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
 
     // ==================== HTTP & Prompt Logic ====================
 
-    private int querySingleChoice(String userPrompt, int optionCount) {
+    private LlmChoiceResult queryStructuredChoice(String userPrompt, int optionCount) {
         try {
-            String body = buildChatCompletionRequestJson(model, SYSTEM_PROMPT, userPrompt);
+            String body = buildChatCompletionRequestJson(endpoint, model, SYSTEM_PROMPT, userPrompt);
             HttpRequest.Builder rb = HttpRequest.newBuilder()
                     .uri(URI.create(endpoint))
                     .timeout(Duration.ofMillis(timeoutMs))
@@ -178,28 +206,62 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
                 recordFailure("HTTP " + resp.statusCode());
-                return -1;
+                return null;
             }
             String content = extractAssistantContent(resp.body());
-            int idx = parseSingleChoiceIndex(content, optionCount);
-            if (idx >= 0) {
+            LlmChoiceResult parsed = parseChoiceWithPlan(content, optionCount);
+            if (parsed != null && parsed.choiceIndex >= 0) {
                 consecutiveFailures = 0;
-                return idx;
+                cooldownUntilMs = 0L;
+                return parsed;
             }
             recordFailure("Unparseable LLM response: " + truncate(content, 80));
-            return -1;
+            return null;
         } catch (Exception e) {
             recordFailure(e.getClass().getSimpleName() + ": " + e.getMessage());
-            return -1;
+            return null;
         }
+    }
+
+    private void preWarmLocalOllama() {
+        try {
+            String body = buildChatCompletionRequestJson(endpoint, model,
+                    "Reply ONLY JSON: {\"choice\":0}", "OPTIONS:\n0: READY");
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(endpoint))
+                    .timeout(Duration.ofMillis(Math.max(12000, timeoutMs)))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body))
+                    .build();
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                System.out.println("[AI-LLM] Pre-warmed local Ollama model: " + model);
+            }
+        } catch (Exception ignored) {
+            // Silent: if Ollama is not running yet, normal fallback & cooldown handle it cleanly
+        }
+    }
+
+    private boolean isInFailureCooldown() {
+        if (cooldownUntilMs <= 0L) return false;
+        long now = System.currentTimeMillis();
+        if (now < cooldownUntilMs) return true;
+        // Cooldown expired -> allow retry (auto-recovery if Ollama was started/reloaded mid-match)
+        cooldownUntilMs = 0L;
+        consecutiveFailures = 0;
+        return false;
     }
 
     private void recordFailure(String reason) {
         consecutiveFailures++;
         long now = System.currentTimeMillis();
+        if (consecutiveFailures >= 4) {
+            cooldownUntilMs = now + FAILURE_COOLDOWN_MS;
+        }
         if (now - lastErrorLogMs >= 5000L) {
             lastErrorLogMs = now;
-            System.out.println("[AI-LLM] Fallback to Heuristic (" + reason + ", failures=" + consecutiveFailures + ")");
+            String cdNote = cooldownUntilMs > now ? ", pausing 20s" : "";
+            System.out.println("[AI-LLM] Fallback to Heuristic (" + reason + ", failures=" + consecutiveFailures + cdNote + ")");
         }
     }
 
@@ -226,25 +288,113 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
     }
 
     public static String buildFreeActionPrompt(AiBoardSnapshot state, List<AiFreeAction> legal) {
-        StringBuilder sb = new StringBuilder(512);
+        return buildFreeActionPrompt(state, legal, AiDifficulty.HARD);
+    }
+
+    public static String buildFreeActionPrompt(AiBoardSnapshot state, List<AiFreeAction> legal, AiDifficulty diff) {
+        StringBuilder sb = new StringBuilder(1024);
+        if (state != null) {
+            if (!state.deckBlueprintSummary.isEmpty()) {
+                sb.append("DECK_BLUEPRINT: ").append(state.deckBlueprintSummary).append("\n");
+            }
+            sb.append("SUMMARY: T").append(state.turnCount)
+              .append(" ").append(state.phase != null ? state.phase.name() : "?")
+              .append(" | Life ").append(state.ownLifeCloth).append(" vs ").append(state.oppLifeCloth)
+              .append(" | Ener ").append(state.ownEnerTotal)
+              .append(" (nextGrow=").append(state.nextGrowEnerCost)
+              .append(", defArts=").append(state.ownDefenseArtsRemaining)
+              .append(", minDefE=").append(state.cheapestDefenseArtsCost).append(")")
+              .append(" | LRIG Lv").append(state.ownLrigLevel).append(" vs Lv").append(state.oppLrigLevel)
+              .append(" | SIGNI ").append(state.countOwnSigni()).append("/3 vs ").append(state.countOppSigni()).append("/3")
+              .append(" | Hand ").append(state.ownHandCount).append(" (Guards=").append(state.ownServantsInHand).append(")\n");
+
+            // 2-Turn Strategic Lookahead + Cross-Click Turn Memory
+            AiTurnLookahead.TurnPlan activePlan = AiTurnLookahead.getActivePlan(state);
+            List<AiTurnLookahead.StanceRollout> rollouts = (activePlan != null && !activePlan.candidates.isEmpty())
+                    ? activePlan.candidates
+                    : AiTurnLookahead.evaluateStances(state, diff != null ? diff : AiDifficulty.HARD);
+            if (!rollouts.isEmpty()) {
+                sb.append("2-TURN LOOKAHEAD:\n").append(AiTurnLookahead.formatCandidatesForPrompt(rollouts));
+            }
+            if (activePlan != null) {
+                sb.append("ACTIVE_PLAN: [").append(activePlan.stance.name())
+                  .append(", reserve=").append(activePlan.targetEnerReserve).append("E] ")
+                  .append(activePlan.rationale).append("\n");
+                if (!activePlan.actionsTaken.isEmpty()) {
+                    sb.append("DONE_SO_FAR: ").append(String.join(" -> ", activePlan.actionsTaken)).append("\n");
+                }
+            }
+        }
         sb.append("STATE: ").append(state != null ? state.toCompactJson() : "{}").append("\nOPTIONS:\n");
         for (int i = 0; i < legal.size(); i++) {
             AiFreeAction a = legal.get(i);
             sb.append(i).append(": ").append(a.kind.name()).append(" - ").append(a.label)
               .append(" (heuristic=").append(String.format("%.1f", a.heuristicScore)).append(")\n");
         }
-        sb.append("Respond ONLY with JSON: {\"choice\": <number>}");
+        sb.append("Reply ONLY JSON: {\"choice\": <number>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<brief>\"}");
         return sb.toString();
     }
 
+    public static boolean isOllamaEndpoint(String endpointUrl) {
+        if (endpointUrl == null) return false;
+        String low = endpointUrl.trim().toLowerCase();
+        return low.contains(":11434") || low.contains("ollama");
+    }
+
+    /**
+     * Derives Ollama's /api/tags URL from a chat completions endpoint (e.g. http://localhost:11434/v1/chat/completions).
+     */
+    public static String deriveOllamaTagsUrl(String endpointUrl) {
+        if (endpointUrl == null || endpointUrl.trim().isEmpty()) {
+            return "http://localhost:11434/api/tags";
+        }
+        try {
+            URI u = URI.create(endpointUrl.trim());
+            String scheme = u.getScheme() != null ? u.getScheme() : "http";
+            String host = u.getHost() != null ? u.getHost() : "localhost";
+            int port = u.getPort();
+            return scheme + "://" + host + (port > 0 ? ":" + port : "") + "/api/tags";
+        } catch (Exception e) {
+            return "http://localhost:11434/api/tags";
+        }
+    }
+
+    /**
+     * Parses installed model names from Ollama's GET /api/tags JSON response.
+     */
+    public static List<String> parseOllamaTagsModels(String jsonBody) {
+        List<String> models = new ArrayList<>();
+        if (jsonBody == null || jsonBody.isEmpty()) return models;
+        Matcher m = OLLAMA_TAG_NAME_PATTERN.matcher(jsonBody);
+        while (m.find()) {
+            String name = m.group(1);
+            if (name != null && !name.trim().isEmpty() && !models.contains(name)) {
+                models.add(name);
+            }
+        }
+        return models;
+    }
+
     public static String buildChatCompletionRequestJson(String model, String systemPrompt, String userPrompt) {
-        return "{\"model\":\"" + escapeJson(model) + "\","
-                + "\"temperature\":0.1,"
-                + "\"max_tokens\":64,"
-                + "\"messages\":["
-                + "{\"role\":\"system\",\"content\":\"" + escapeJson(systemPrompt) + "\"},"
-                + "{\"role\":\"user\",\"content\":\"" + escapeJson(userPrompt) + "\"}"
-                + "]}";
+        return buildChatCompletionRequestJson(OfflineConfig.DEFAULT_LLM_ENDPOINT, model, systemPrompt, userPrompt);
+    }
+
+    public static String buildChatCompletionRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt) {
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("{\"model\":\"").append(escapeJson(model)).append("\",")
+          .append("\"temperature\":0.1,")
+          .append("\"max_tokens\":160,")
+          .append("\"response_format\":{\"type\":\"json_object\"},");
+        if (isOllamaEndpoint(endpointUrl)) {
+            // Disable thinking chains (critical for qwen3:4b so max_tokens isn't consumed by <think>)
+            // and keep the model hot in GPU VRAM between player turns!
+            sb.append("\"think\":false,\"keep_alive\":\"15m\",");
+        }
+        sb.append("\"messages\":[")
+          .append("{\"role\":\"system\",\"content\":\"").append(escapeJson(systemPrompt)).append("\"},")
+          .append("{\"role\":\"user\",\"content\":\"").append(escapeJson(userPrompt)).append("\"}")
+          .append("]}");
+        return sb.toString();
     }
 
     /**
@@ -282,6 +432,27 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             }
         }
         return out.toString();
+    }
+
+    /**
+     * Parses {"choice": N, "stance": "...", "plan": "..."} while staying 100% backward-compatible
+     * with plain {"choice": N} responses.
+     */
+    public static LlmChoiceResult parseChoiceWithPlan(String content, int maxExclusive) {
+        int idx = parseSingleChoiceIndex(content, maxExclusive);
+        if (idx < 0) return null;
+        String cleaned = THINK_BLOCK_PATTERN.matcher(content).replaceAll("").trim();
+        AiTurnLookahead.StrategicStance stance = null;
+        Matcher sm = STANCE_STR_PATTERN.matcher(cleaned);
+        if (sm.find()) {
+            stance = AiTurnLookahead.parseStance(sm.group(1));
+        }
+        String plan = "";
+        Matcher pm = PLAN_STR_PATTERN.matcher(cleaned);
+        if (pm.find()) {
+            plan = truncate(pm.group(1).trim(), 90);
+        }
+        return new LlmChoiceResult(idx, stance, plan);
     }
 
     /**

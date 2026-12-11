@@ -116,6 +116,7 @@ public final class AiPhaseStrategy {
     // ==================== MAIN PHASE ====================
 
     private boolean handleMainPhase(AiBoardSnapshot state, PlayerControl pc) {
+        AiTurnLookahead.getOrComputePlan(state, difficulty);
         List<AiFreeAction> legal = new ArrayList<>();
         legal.add(AiFreeAction.pass("end main phase"));
 
@@ -154,7 +155,8 @@ public final class AiPhaseStrategy {
                                     : (state.ownEnerTotal > AiBoardEvaluator.calculateEnerReserve(state, difficulty) ? 28.0 : -10.0);
                             if (score > 0.0) {
                                 legal.add(new AiFreeAction(FreeActionKind.CAST_SPELL,
-                                        ref.getName(), c3d, ci, null, null, score));
+                                        AiAbilityClassifier.describeCompact(ref.getName(), prof),
+                                        c3d, ci, null, null, score));
                             }
                         }
                     }
@@ -200,10 +202,12 @@ public final class AiPhaseStrategy {
                     if (ab == null || !isAbilityUseful(ab, state, false, false)) continue;
                     String key = "LRIG:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 2) continue;
+                    AbilityProfile prof = AiAbilityClassifier.classify(ab);
                     double score = scoreLrigDeckAbility(state, ab, false);
                     if (score > 0.0) {
+                        String compact = AiAbilityClassifier.describeCompact(resolveAbilityCardName(ab), prof);
                         legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                                "LRIGDeck#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, score));
+                                compact + " @" + i, null, null, ab, null, score));
                     }
                 }
             }
@@ -219,7 +223,7 @@ public final class AiPhaseStrategy {
         }
 
         AiFreeAction chosen = provider.chooseFreeAction(state, legal);
-        return executeFreeAction(chosen, pc, UseTiming.MAIN);
+        return executeFreeAction(state, chosen, pc, UseTiming.MAIN);
     }
 
     private void collectFieldActionAbilities(Card3D c3d, LaneSnapshot sourceLane, AiBoardSnapshot state, List<AiFreeAction> legal) {
@@ -245,8 +249,9 @@ public final class AiPhaseStrategy {
             }
             if (score <= 0.0) continue;
             String name = ci.getCardReference() != null ? ci.getCardReference().getName() : ("Card#" + ci.getId());
+            String compact = AiAbilityClassifier.describeCompact(name, prof);
             legal.add(new AiFreeAction(FreeActionKind.ACTIVATE_FIELD_ABILITY,
-                    name + " [ab=" + ab.getAbilityId() + "]@" + i, c3d, ci, ab, null, score));
+                    compact + " @" + i, c3d, ci, ab, null, score));
         }
     }
 
@@ -264,6 +269,7 @@ public final class AiPhaseStrategy {
     // ==================== ATTACK PHASE ====================
 
     private boolean handleAttackPreStep(AiBoardSnapshot state, PlayerControl pc) {
+        AiTurnLookahead.getOrComputePlan(state, difficulty);
         List<AiFreeAction> legal = new ArrayList<>();
         legal.add(AiFreeAction.pass("end attack pre-step"));
 
@@ -276,20 +282,23 @@ public final class AiPhaseStrategy {
                     if (ab == null || !isAbilityUseful(ab, state, false, true)) continue;
                     String key = "LRIG_ATK:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 1) continue;
-                    double score = AiMainPhasePlanner.scoreAttackPreAbility(state, AiAbilityClassifier.classify(ab), difficulty);
+                    AbilityProfile prof = AiAbilityClassifier.classify(ab);
+                    double score = AiMainPhasePlanner.scoreAttackPreAbility(state, prof, difficulty);
                     if (score > 0.0) {
+                        String compact = AiAbilityClassifier.describeCompact(resolveAbilityCardName(ab), prof);
                         legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                                "Attack ARTS/Assist#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, score));
+                                compact + " @" + i, null, null, ab, null, score));
                     }
                 }
             }
         }
 
         AiFreeAction chosen = provider.chooseFreeAction(state, legal);
-        return executeFreeAction(chosen, pc, UseTiming.ATTACK);
+        return executeFreeAction(state, chosen, pc, UseTiming.ATTACK);
     }
 
     private boolean handleDefenseStep(AiBoardSnapshot state, PlayerControl pc) {
+        AiTurnLookahead.getOrComputePlan(state, difficulty);
         List<AiFreeAction> legal = new ArrayList<>();
         legal.add(AiFreeAction.pass("end defense step"));
 
@@ -301,10 +310,12 @@ public final class AiPhaseStrategy {
                     if (ab == null || !isAbilityUseful(ab, state, true, false)) continue;
                     String key = "LRIG_DEF:" + ab.getSourceCardId() + ":" + ab.getAbilityId();
                     if (abilityUsesThisTurn.getOrDefault(key, 0) >= 1) continue;
-                    double score = AiMainPhasePlanner.scoreDefenseAbility(state, AiAbilityClassifier.classify(ab), difficulty);
+                    AbilityProfile prof = AiAbilityClassifier.classify(ab);
+                    double score = AiMainPhasePlanner.scoreDefenseAbility(state, prof, difficulty);
                     if (score > 0.0) {
+                        String compact = AiAbilityClassifier.describeCompact(resolveAbilityCardName(ab), prof);
                         legal.add(new AiFreeAction(FreeActionKind.USE_LRIG_DECK_ABILITY,
-                                "Defense ARTS/Assist#" + ab.getSourceCardId() + "@" + i, null, null, ab, null, score));
+                                compact + " @" + i, null, null, ab, null, score));
                     }
                 }
             }
@@ -315,7 +326,7 @@ public final class AiPhaseStrategy {
             int blocks = AiMainPhasePlanner.estimateGrantedDamageBlocks(AiAbilityClassifier.classify(chosen.ability));
             AiStateSerializer.recordDefenseArtsUsed(state.turnCount, blocks);
         }
-        return executeFreeAction(chosen, pc, UseTiming.ATTACK);
+        return executeFreeAction(state, chosen, pc, UseTiming.ATTACK);
     }
 
     private boolean handleSigniAttackStep(AiBoardSnapshot state, PlayerControl pc) {
@@ -343,7 +354,7 @@ public final class AiPhaseStrategy {
         }
 
         AiFreeAction chosen = provider.chooseFreeAction(state, legal);
-        return executeFreeAction(chosen, pc, UseTiming.ATTACK);
+        return executeFreeAction(state, chosen, pc, UseTiming.ATTACK);
     }
 
     private boolean handleLrigAttackStep(AiBoardSnapshot state, PlayerControl pc) {
@@ -353,14 +364,22 @@ public final class AiPhaseStrategy {
         if (lrig != null && lrig.getCardIndex() != null && lrig.getCardIndex().getIndexedInstance() != null
                 && !lrig.getCardIndex().getIndexedInstance().isState(CardStateFlag.DOWNED)) {
             AiFreeAction atk = new AiFreeAction(FreeActionKind.ATTACK_LRIG, "Center LRIG Attack", lrig, lrig.getCardIndex(), null, null, 100.0);
-            return executeFreeAction(atk, pc, UseTiming.ATTACK);
+            return executeFreeAction(state, atk, pc, UseTiming.ATTACK);
         }
-        return executeFreeAction(AiFreeAction.pass("LRIG already downed"), pc, UseTiming.ATTACK);
+        return executeFreeAction(state, AiFreeAction.pass("LRIG already downed"), pc, UseTiming.ATTACK);
     }
 
     // ==================== Action Execution ====================
 
-    private boolean executeFreeAction(AiFreeAction action, PlayerControl pc, int timing) {
+    private static String resolveAbilityCardName(Ability ab) {
+        CardIndex src = AiAbilityClassifier.resolveSourceCardIndex(ab);
+        if (src != null && src.getCardReference() != null && src.getCardReference().getName() != null) {
+            return src.getCardReference().getName();
+        }
+        return ab != null ? ("Card#" + ab.getSourceCardId()) : "Card";
+    }
+
+    private boolean executeFreeAction(AiBoardSnapshot state, AiFreeAction action, PlayerControl pc, int timing) {
         if (action != null && action.kind == FreeActionKind.WAIT_ASYNC) {
             return false; // Waiting for background LLM response without blocking JavaFX thread
         }
@@ -370,6 +389,9 @@ public final class AiPhaseStrategy {
             return true;
         }
 
+        if (state != null) {
+            AiTurnLookahead.recordActionTaken(state.turnCount, state.ownTurn, action.label);
+        }
         System.out.println("[AI] Executing " + action);
         switch (action.kind) {
             case PLAY_SIGNI:

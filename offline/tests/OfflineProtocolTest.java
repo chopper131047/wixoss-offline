@@ -67,12 +67,26 @@ public final class OfflineProtocolTest {
         System.out.println("[PASS] testPacketAndChecksum");
     }
 
+    private static Path resolveDeckPath(String preferredName, String fallbackName) {
+        for (String name : new String[]{preferredName, fallbackName}) {
+            Path direct = Path.of("decks", name);
+            if (Files.exists(direct)) return direct;
+            try (java.util.stream.Stream<Path> s = Files.walk(Path.of("decks"))) {
+                Path found = s.filter(Files::isRegularFile)
+                        .filter(p -> p.getFileName().toString().equalsIgnoreCase(name))
+                        .findFirst().orElse(null);
+                if (found != null) return found;
+            } catch (Exception ignored) {}
+        }
+        return Path.of("decks", preferredName);
+    }
+
     private static void testDeckLoading() throws Exception {
         DeckFileLoader.ensureCardsLoaded();
-        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(Path.of("decks", "WDK01_RedDoping.deck"));
-        assertEquals(40, d1.mainDeck.size(), "WDK01 main deck size = 40");
-        assertEquals(10, d1.lrigDeck.size(), "WDK01 lrig deck size = 10");
-        assertTrue(!d1.hasAssistLRIG, "WDK01 has no assist LRIGs");
+        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(resolveDeckPath("WDK01_RedDoping.deck", "WX26_P1_Ril.deck"));
+        assertEquals(40, d1.mainDeck.size(), "Primary test deck main deck size = 40");
+        assertEquals(10, d1.lrigDeck.size(), "Primary test deck lrig deck size = 10");
+        assertTrue(!d1.hasAssistLRIG, "Primary test deck has no assist LRIGs");
 
         // Also test a Diva deck with Assist LRIGs
         Path assistPath = Path.of("decks", "WXDi001_AncientSurprise.deck");
@@ -119,8 +133,8 @@ public final class OfflineProtocolTest {
     }
 
     private static void testAuthoritativeGameState() throws Exception {
-        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(Path.of("decks", "WDK01_RedDoping.deck"));
-        DeckFileLoader.ParsedDeck d2 = DeckFileLoader.loadDeck(Path.of("decks", "WDK02_BlueCatharsis.deck"));
+        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(resolveDeckPath("WDK01_RedDoping.deck", "WX26_P1_Ril.deck"));
+        DeckFileLoader.ParsedDeck d2 = DeckFileLoader.loadDeck(resolveDeckPath("WDK02_BlueCatharsis.deck", "WX26_P1_Mel.deck"));
         AuthoritativeGameState st = new AuthoritativeGameState(d1, d2, AuthoritativeGameState.ROLE_HOST, 12345L);
 
         List<String> hostLrig = st.buildOpenLRIGArgs(AuthoritativeGameState.ROLE_HOST);
@@ -216,8 +230,8 @@ public final class OfflineProtocolTest {
     private static void testLiveUdpGameSession() throws Exception {
         int testGamePort = 42150;
         int testMetaPort = 42151;
-        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(Path.of("decks", "WDK01_RedDoping.deck"));
-        DeckFileLoader.ParsedDeck d2 = DeckFileLoader.loadDeck(Path.of("decks", "WDK02_BlueCatharsis.deck"));
+        DeckFileLoader.ParsedDeck d1 = DeckFileLoader.loadDeck(resolveDeckPath("WDK01_RedDoping.deck", "WX26_P1_Ril.deck"));
+        DeckFileLoader.ParsedDeck d2 = DeckFileLoader.loadDeck(resolveDeckPath("WDK02_BlueCatharsis.deck", "WX26_P1_Mel.deck"));
         AuthoritativeGameState st = new AuthoritativeGameState(d1, d2, AuthoritativeGameState.ROLE_HOST, 999L);
 
         GameSession session = new GameSession(testGamePort, testMetaPort, st);
@@ -422,8 +436,14 @@ public final class OfflineProtocolTest {
             assertTrue(searchRqxG.getDataArgument(2).endsWith("~DL"), "Honest card 2 expanded with ~DL: " + searchRqxG.getDataArgument(2));
 
             // 11f. Regression test for Assist LRIG Grow (ACTLRIG + PAY -> opponent receives GROW, NOT ACTLRIG!)
-            // Use Guest's LRIG card (index 3 in WDK02 is a Level 1/2/3 LRIG; isLRIG returns true for both LRIG & LRIG_ASSIST)
-            AuthoritativeGameState.CardRecord guestAssistCand = st.getPlayer(1).lrigDeckOrdered.get(3);
+            List<AuthoritativeGameState.CardRecord> guestLrigs = new java.util.ArrayList<>();
+            for (AuthoritativeGameState.CardRecord cr : st.getPlayer(1).lrigDeckOrdered) {
+                open.batoru.data.Card cRef = open.batoru.data.CardLoader.getCardByImageSet(cr.imageSet);
+                if (cRef != null && open.batoru.data.CardConst.CardType.isLRIG(cRef.getType())) {
+                    guestLrigs.add(cr);
+                }
+            }
+            AuthoritativeGameState.CardRecord guestAssistCand = guestLrigs.get(guestLrigs.size() - 1);
             guestAssistCand.zone = "DL";
             send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("ACTLRIG", GameSession.GUEST_KEY, "360", String.valueOf(guestAssistCand.id)));
             PacketParser actLrigAckG = recv(guestSock);
@@ -439,7 +459,7 @@ public final class OfflineProtocolTest {
             assertEquals("G", growPushH.getDataArgument(3), "Host GROW$360 arg[3] is paid Ener color");
 
             // Cancelled Assist LRIG Grow (ACTLRIG + PAY|!1 -> opponent receives GROW|0)
-            AuthoritativeGameState.CardRecord guestAssistCand2 = st.getPlayer(1).lrigDeckOrdered.get(4);
+            AuthoritativeGameState.CardRecord guestAssistCand2 = guestLrigs.get(Math.max(1, guestLrigs.size() - 2));
             guestAssistCand2.zone = "DL";
             send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("ACTLRIG", GameSession.GUEST_KEY, "361", String.valueOf(guestAssistCand2.id)));
             PacketParser actLrigAckG2 = recv(guestSock);
@@ -515,6 +535,32 @@ public final class OfflineProtocolTest {
             assertTrue(refTrashH.getDataArgument(1).endsWith("~LC"), "Refresh Penalty token has ~LC zone suffix: " + refTrashH.getDataArgument(1));
             assertEquals(refTrashH.getDataArgument(1), refTrashG.getDataArgument(1), "Both players trash the exact same top Life Cloth card");
             assertEquals(lcBeforeRefresh - 1, st.getPlayer(0).lifeCloth.size(), "Host Life Cloth decremented by 1 on refresh");
+
+            // 11j. Regression test for paid Center LRIG ActionGrow when opponent RQ arrives before PAY (and rogue CARD_HINT!)
+            //      CARD_HINT must NOT prematurely resolve ActionGrow without the paid Ener IDs from PAY!
+            AuthoritativeGameState.CardRecord guestNextLrig = guestLrigs.get(Math.min(1, guestLrigs.size() - 1));
+            guestNextLrig.zone = "DL";
+            assertTrue(guestNextLrig != null, "Guest has an LRIG card in DL for paid grow test");
+            // Host (opponent) queues RQ#1120|ActionGrow first
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1120", "ActionGrow"));
+            Thread.sleep(25);
+            // Guest dispatches ActionManualGrow (sends GROW_NEXT, and even if a rogue CARD_HINT arrives, ActionGrow must wait for PAY!)
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "GROW_NEXT", "1120", String.valueOf(guestNextLrig.id)));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "CARD_HINT", "1120", String.valueOf(guestNextLrig.id), "DL", "1"));
+            Thread.sleep(25);
+            // Guest pays 2 Green Ener cards via PAY#1120|-40|G|-41|G
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("PAY", GameSession.GUEST_KEY, "1120", "-40", "G", "-41", "G"));
+            PacketParser payxG1120 = recv(guestSock);
+            PacketParser growRqxH1120 = recv(hostSock);
+            assertEquals("PAYX", payxG1120.getPacketDataToken(), "Guest gets PAYX for paid Grow 1120");
+            assertEquals("RQX", growRqxH1120.getPacketDataToken(), "Host gets RQX for paid Grow 1120");
+            assertEquals("1120", growRqxH1120.getDataArgument(0), "Host Grow RQX order=1120");
+            assertTrue(growRqxH1120.getDataArgument(1).endsWith("~DL"), "Host Grow RQX arg[1] has ~DL: " + growRqxH1120.getDataArgument(1));
+            assertEquals(6, growRqxH1120.getDataArgsNum(), "Host Grow RQX MUST carry paid Ener args (order, nextLrig, -40, G, -41, G)");
+            assertEquals("-40", growRqxH1120.getDataArgument(2), "Host Grow RQX enerId1 preserved");
+            assertEquals("G", growRqxH1120.getDataArgument(3), "Host Grow RQX color1 preserved");
+            assertEquals("-41", growRqxH1120.getDataArgument(4), "Host Grow RQX enerId2 preserved");
+            assertEquals("G", growRqxH1120.getDataArgument(5), "Host Grow RQX color2 preserved");
 
             // 12. Regression test for Surrender (GG -> sender gets GGX$!1|0, opponent gets GG$0|1|1)
             send(guestSock, localhost, testGamePort, PacketUtil.buildPacket("GG", GameSession.GUEST_KEY));

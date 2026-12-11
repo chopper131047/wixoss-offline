@@ -400,7 +400,9 @@ public final class OfflineHooks {
         //    queues an action with a known CardIndex from a hidden zone (O/H/DL/LC/D), HOST will NOT call
         //    requestData(), whereas GUEST (holding dummy id=0) WILL call requestData()!
         //    Sending CARD_HINT lets GameSession immediately resolve GUEST's RQ with the exact card id!
-        if (orderId > 0) {
+        //    IMPORTANT: Never emit CARD_HINT for ActionManual* / ActionEffectManual* (e.g. ActionManualGrow
+        //    holds cardIndexNextLRIG in DL, which would prematurely resolve opponent's ActionGrow without paid Ener!).
+        if (orderId > 0 && !simple.startsWith("ActionManual") && !simple.startsWith("ActionEffectManual")) {
             CardIndex ci = extractCardIndex(action);
             if (ci != null && ci.getId() != 0) {
                 String loc = locStr(ci.getLocation());
