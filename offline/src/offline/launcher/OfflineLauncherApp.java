@@ -290,10 +290,13 @@ public final class OfflineLauncherApp extends Application {
     private void refreshDeckList() {
         List<String> items = new ArrayList<>();
         if (Files.isDirectory(DECKS_DIR)) {
-            try (Stream<Path> s = Files.list(DECKS_DIR)) {
-                s.filter(p -> p.getFileName().toString().toLowerCase().endsWith(".deck"))
-                 .sorted(Comparator.comparing(p -> p.getFileName().toString().toLowerCase()))
-                 .forEach(p -> items.add("decks\\" + p.getFileName().toString()));
+            try (Stream<Path> s = Files.walk(DECKS_DIR)) {
+                s.filter(Files::isRegularFile)
+                 .filter(p -> p.getFileName().toString().toLowerCase().endsWith(".deck"))
+                 .sorted(Comparator
+                         .comparingInt((Path p) -> DECKS_DIR.equals(p.getParent()) ? 0 : 1)
+                         .thenComparing(p -> DECKS_DIR.relativize(p).toString().toLowerCase()))
+                 .forEach(p -> items.add(p.toString()));
             } catch (Exception e) {
                 System.err.println("[OfflineLauncher] Failed to list decks: " + e);
             }

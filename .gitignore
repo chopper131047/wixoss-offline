@@ -3,6 +3,7 @@
 
 # Track only the Offline 2P & AI Mod source, tests, build script, and launcher
 !.gitignore
+!LICENSE
 !README.md
 !LAUNCH_OFFLINE_2P.bat
 !offline/
