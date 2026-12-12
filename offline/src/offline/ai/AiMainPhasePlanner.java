@@ -295,6 +295,20 @@ public final class AiMainPhasePlanner {
             return -50.0;
         }
 
+        // Never activate a Trash-targeting ability/ARTS (e.g. WX24-P4-032 Invitation to Beauty's Exhibition:
+        // "Target up to 2 cards from your trash, put into ener...") when own Trash is empty (also prevents
+        // upstream Open!batoru NPE when 0 targets are returned!), and hold 2-card Trash ARTS until >= 2 cards!
+        boolean isModalChoice = actDescLow.contains("choose ") || actDescLow.contains("どちらか") || actDescLow.contains("以下选");
+        if (p.recoversTrash && !p.millsSelf && !p.isGameLongEmblem && !isModalChoice) {
+            if (state.ownTrashCount == 0) {
+                return -100.0;
+            }
+            if (isLrigDeck && p.isArts && state.ownTrashCount < 2
+                    && (actDescLow.contains("2 ") || actDescLow.contains("２枚") || actDescLow.contains("2张"))) {
+                return -45.0;
+            }
+        }
+
         // Patience for finite one-shot Main-Phase LRIG Deck ARTS (e.g. WX25-P1-046 Exchange Enhance,
         // WX26-P1-042 Spiral Whip, WX24-D1-09 Draw Enhance):
         // Don't burn them on Turn 1 / Lv1 when hand ALREADY has playable Lv1 SIGNIs!

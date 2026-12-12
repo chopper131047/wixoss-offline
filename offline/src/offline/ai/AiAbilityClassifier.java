@@ -445,7 +445,8 @@ public final class AiAbilityClassifier {
                 && (t.contains("put") || t.contains("add") || t.contains("recover") || t.contains("ライフクロス"));
         boolean burnsEner = (t.contains("opponent") && t.contains("ener") && t.contains("trash"))
                 || t.contains("対戦相手のエナゾーン");
-        boolean recoversTrash = t.contains("from your trash") || t.contains("トラッシュから");
+        boolean recoversTrash = t.contains("from your trash") || t.contains("トラッシュから")
+                || t.contains("从你的废弃区");
         boolean limitUpper = t.contains("limit upper") || t.contains("リミットアッパー");
 
         double maxPwr = parseFirstNumber(POWER_OR_LESS, t);

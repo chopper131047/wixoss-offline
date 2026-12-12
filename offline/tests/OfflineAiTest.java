@@ -1494,6 +1494,35 @@ public final class OfflineAiTest {
         double gothDef = AiMainPhasePlanner.scoreDefenseAbility(oppDefBoard, gothically, AiDifficulty.HARD);
         assertTrue(gothDef > 30.0, "Gothically Boundary FIRES during opponent ATTACK_DEF: " + gothDef);
 
+        // 4. Trash-targeting ARTS (e.g. WX24-P4-032 Invitation to Beauty's Exhibition) MUST be held when Trash is empty or < 2!
+        AbilityProfile beautyExhib = AiAbilityClassifier.classifyText(
+                "Target up to 2 cards without #G [Guard] from your trash, and put them into the ener zone. If you placed one green card and another white, red, blue, or black card, draw 2 cards.",
+                0, null, 0, 0, 0, false, false, false, true, false, false, true);
+        assertTrue(beautyExhib.recoversTrash, "Invitation to Beauty's Exhibition classified with recoversTrash");
+        AiBoardSnapshot emptyTrashT1 = new AiBoardSnapshot(
+                1, GamePhase.MAIN, true, false, 1, 2.0, 0, "GREEN", false,
+                7, 7, 5, 5, 30, 30, 1, 0, new EnumMap<>(CardColor.class),
+                Collections.emptyList(), Collections.emptyList(),
+                1, 0, 0, 0, false, 1, new EnumMap<>(CardColor.class), 0, t1GoodHand);
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(emptyTrashT1, beautyExhib, true, AiDifficulty.HARD) < -50.0,
+                "Invitation to Beauty's Exhibition HELD when ownTrashCount == 0");
+
+        AiBoardSnapshot oneTrashT2 = new AiBoardSnapshot(
+                3, GamePhase.MAIN, true, false, 2, 5.0, 0, "GREEN", false,
+                7, 7, 4, 4, 28, 28, 2, 1, new EnumMap<>(CardColor.class),
+                Collections.emptyList(), Collections.emptyList(),
+                2, 1, 0, 0, false, 2, new EnumMap<>(CardColor.class), 0, t1GoodHand);
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(oneTrashT2, beautyExhib, true, AiDifficulty.HARD) < 0.0,
+                "Invitation to Beauty's Exhibition HELD when ownTrashCount == 1 (< 2 targets)");
+
+        AiBoardSnapshot fullTrashT3 = new AiBoardSnapshot(
+                5, GamePhase.MAIN, true, false, 3, 6.0, 0, "GREEN", false,
+                6, 6, 4, 4, 24, 24, 2, 2, new EnumMap<>(CardColor.class),
+                Collections.emptyList(), Collections.emptyList(),
+                3, 4, 0, 0, false, 0, new EnumMap<>(CardColor.class), 0, t1GoodHand);
+        assertTrue(AiMainPhasePlanner.scoreMainPhaseAbility(fullTrashT3, beautyExhib, true, AiDifficulty.HARD) > 40.0,
+                "Invitation to Beauty's Exhibition PLAYED when ownTrashCount >= 2");
+
         System.out.println("[PASS] testEmblemArtsFirstPlayAndDefenseArtsAttackGuard");
     }
 }

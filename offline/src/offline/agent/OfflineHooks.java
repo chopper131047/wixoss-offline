@@ -32,8 +32,10 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -271,7 +273,16 @@ public final class OfflineHooks {
             if (role != null && loc != null) {
                 Zone z = open.batoru.game.FieldData.getZoneByLocation(role, loc);
                 if (z != null) {
-                    return Math.min(count, z.getTotalCards());
+                    int total = z.getTotalCards();
+                    // WIXOSS rule: cards in REVEALED/LOOKED originating from DECK_MAIN still count as top of deck
+                    // (e.g. ActionReveal last deck card followed by enerCharge(1) in Batch 2 G24 Yukime!)
+                    if (loc == CardLocation.DECK_MAIN) {
+                        Zone zr = open.batoru.game.FieldData.getZoneByLocation(role, CardLocation.REVEALED);
+                        Zone zo = open.batoru.game.FieldData.getZoneByLocation(role, CardLocation.LOOKED);
+                        if (zr != null) total += zr.getTotalCards();
+                        if (zo != null) total += zo.getTotalCards();
+                    }
+                    return Math.min(count, total);
                 }
             }
         } catch (Exception ignored) {}
@@ -428,6 +439,33 @@ public final class OfflineHooks {
         //    (ActionManualGrow holds cardIndexNextLRIG in DL, which would prematurely resolve opponent's ActionGrow without paid Ener!).
         if (orderId > 0 && !simple.startsWith("ActionManual") && !simple.startsWith("ActionEffectManual")
                 && !"ActionGrow".equals(simple)) {
+            // 3a. Multi-card ActionDiscard holds its cards in List<CardIndex> listCards (not cardIndex),
+            //     e.g. immediately after ActionManualChoiceHand (SELCH) / ActionPlayerChoiceCard!
+            if ("ActionDiscard".equals(simple)) {
+                List<CardIndex> list = extractCardIndexList(action);
+                if (list != null && !list.isEmpty()) {
+                    boolean allKnown = true;
+                    boolean anyHidden = false;
+                    StringBuilder sb = new StringBuilder("CARD_HINT_LIST|").append(orderId);
+                    for (CardIndex item : list) {
+                        if (item == null || item.getId() == 0) {
+                            allKnown = false;
+                            break;
+                        }
+                        String loc = locStr(item.getLocation());
+                        if ("O".equals(loc) || "H".equals(loc) || "DL".equals(loc) || "LC".equals(loc) || "D".equals(loc)) {
+                            anyHidden = true;
+                        }
+                        String img = item.getImageSet() != null ? item.getImageSet() : "";
+                        sb.append('|').append(item.getId()).append('~').append(loc)
+                                .append('~').append(roleIdStr(item.getCurrentOwnerSafe()))
+                                .append('~').append(img);
+                    }
+                    if (allKnown && anyHidden) {
+                        sendMeta(sb.toString());
+                    }
+                }
+            }
             CardIndex ci = extractCardIndex(action);
             if (ci != null && ci.getId() != 0) {
                 String loc = locStr(ci.getLocation());
@@ -553,6 +591,25 @@ public final class OfflineHooks {
             }
             cls = cls.getSuperclass();
         }
+        return null;
+    }
+
+    private static List<CardIndex> extractCardIndexList(Object action) {
+        if (action == null) return null;
+        try {
+            Field f = action.getClass().getDeclaredField("listCards");
+            f.setAccessible(true);
+            Object v = f.get(action);
+            if (v instanceof List<?>) {
+                List<CardIndex> out = new ArrayList<>();
+                for (Object elem : (List<?>) v) {
+                    if (elem instanceof CardIndex) {
+                        out.add((CardIndex) elem);
+                    }
+                }
+                return out;
+            }
+        } catch (Exception ignored) {}
         return null;
     }
 

@@ -25,6 +25,8 @@ public final class AuthoritativeGameState {
         public String zone; // short label: D, DL, H, LC, E, T, C, O, R, L, LL, LR, SL, SC, SR, K, X
         /** Tracks where a card in temporary zones (R/O) originated from (e.g. "D" for deck top). */
         public String originZone;
+        /** Non-null when opponent already received id~img~zone while this card remained in that exact hidden zone. */
+        public String revealedToOpponentInZone;
 
         public CardRecord(int id, int ownerRole, String imageSet, String zone) {
             this.id = id;
@@ -298,6 +300,7 @@ public final class AuthoritativeGameState {
             if (pc == null) break;
             pc.card.zone = "H";
             pc.card.originZone = "H";
+            pc.card.revealedToOpponentInZone = null;
             pz.hand.add(pc.card);
             drawn.add(pc.card);
         }
@@ -340,6 +343,25 @@ public final class AuthoritativeGameState {
             return fromTop ? list.get(offset) : list.get(list.size() - 1 - offset);
         }
         return null;
+    }
+
+    /**
+     * Pops the card at the given offset from top/bottom of a hidden stack ("LC" or "D").
+     * Used when an action (e.g. Hanare Luminous Crush override -> new ActionTrash(lcDummyCardIndex))
+     * targets a face-down stack card directly via dummy CardIndex (cid=0, loc=LC/D).
+     */
+    public synchronized CardRecord popCardAtOffset(int role, String zoneShort, boolean fromTop, int offset) {
+        if (role < 0 || role >= players.length) return null;
+        PlayerZones pz = players[role];
+        LinkedList<CardRecord> list = selectZoneList(pz, zoneShort);
+        if (list == null || list.isEmpty()) return null;
+        int clamped = Math.max(0, Math.min(offset, list.size() - 1));
+        if ("LC".equals(zoneShort) || "LIFE_CLOTH".equals(zoneShort)) {
+            int idx = fromTop ? (list.size() - 1 - clamped) : clamped;
+            return list.remove(idx);
+        }
+        int idx = fromTop ? clamped : (list.size() - 1 - clamped);
+        return list.remove(idx);
     }
 
     public synchronized List<CardRecord> peekDeckCards(int role, int count, boolean fromTop) {
@@ -400,6 +422,7 @@ public final class AuthoritativeGameState {
             if (c.ownerRole == role && "T".equals(c.zone)) {
                 c.zone = "D";
                 c.originZone = "D";
+                c.revealedToOpponentInZone = null;
                 if (!pz.mainDeck.contains(c)) {
                     pz.mainDeck.addLast(c);
                 }
@@ -421,6 +444,7 @@ public final class AuthoritativeGameState {
             if (c == null) break;
             c.zone = "LC";
             c.originZone = "LC";
+            c.revealedToOpponentInZone = null;
             pz.lifeCloth.addLast(c);
             added++;
         }
@@ -490,6 +514,7 @@ public final class AuthoritativeGameState {
         pz.looked.remove(c);
 
         c.zone = newZone;
+        c.revealedToOpponentInZone = null;
         if (!"R".equals(newZone) && !"O".equals(newZone)) {
             c.originZone = newZone;
         }
@@ -587,6 +612,14 @@ public final class AuthoritativeGameState {
             CardRecord c = cardsById.get(id);
             if (c == null) return rawToken;
             if (isHiddenZone(c.zone)) {
+                // If opponent ALREADY received id~img~zone while c stayed in this exact hidden zone
+                // (e.g. chosen in LOOKED "O" once, stayed in "O", then chosen again to return to deck),
+                // sending id~img~O a second time crashes RandomizedPrivateCardResolver.getPrivateCard (-1)!
+                // Sending plain id lets IndexRegistry resolve the already-known Card3D cleanly!
+                if (c.zone.equals(c.revealedToOpponentInZone)) {
+                    return rawToken;
+                }
+                c.revealedToOpponentInZone = c.zone;
                 return c.fullToken(c.zone);
             }
             return rawToken;

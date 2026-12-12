@@ -87,10 +87,14 @@ public final class AiPhaseStrategy {
         CutInResponse cutIn = (rules.getEffectProcessor() != null)
                 ? rules.getEffectProcessor().getCutInResponse() : null;
         if (cutIn != null && cutIn.isWaitingForOpponentResponse()) {
-            // If we are the opponent waiting to respond to cut-in -> pass cut-in
-            System.out.println("[AI] Passing Cut-In response");
-            pc.onManualPhaseNext();
-            return true;
+            // Only pass if WE are the opponent responding to Cut-In (never the Spell/ARTS caster!)
+            CardIndex cutSrc = cutIn.getSourceCardIndex();
+            if (cutSrc == null || cutSrc.getCurrentOwnerSafe() != game.getPlayerRole()) {
+                System.out.println("[AI] Passing Cut-In response");
+                pc.onManualPhaseNext();
+                return true;
+            }
+            return false;
         }
 
         GamePhase phase = state.phase;

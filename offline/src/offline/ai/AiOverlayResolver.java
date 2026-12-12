@@ -63,6 +63,8 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 
@@ -975,14 +977,39 @@ public final class AiOverlayResolver {
 
     private static List<Card3D> findValidCardSubset(List<Card3D> candidates, ConditionHandler<CardIndex> condition, int size) {
         if (candidates == null || condition == null || size <= 0 || candidates.size() < size) return null;
-        int limit = Math.min(candidates.size(), 16); // Bounded search -> always < 1ms
+        // For pairs (size <= 2, e.g. One Form Divided into Many Guard from 23+ Ener cards), search ALL candidates!
+        // For size >= 3, prioritize distinct cards (Guard, colors, levels) into the first 24 candidates.
+        List<Card3D> ordered = (size <= 2 || candidates.size() <= 24) ? candidates : prioritizeDiverseCandidates(candidates);
+        int limit = (size <= 2) ? ordered.size() : Math.min(ordered.size(), 24);
         List<Card3D> current = new ArrayList<>(size);
         List<CardIndex> currentIdx = new ArrayList<>(size);
-        int[] checks = new int[]{300};
-        if (searchSubset(candidates, limit, size, 0, condition, current, currentIdx, checks)) {
+        int[] checks = new int[]{size <= 2 ? 2500 : 1200};
+        if (searchSubset(ordered, limit, size, 0, condition, current, currentIdx, checks)) {
             return current;
         }
         return null;
+    }
+
+    /** Brings Guard cards and distinct colors/levels to the front so bounded subset search never misses them. */
+    private static List<Card3D> prioritizeDiverseCandidates(List<Card3D> candidates) {
+        List<Card3D> front = new ArrayList<>();
+        List<Card3D> rest = new ArrayList<>();
+        Set<String> seenKeys = new HashSet<>();
+        for (Card3D c3d : candidates) {
+            if (c3d == null || c3d.getCardIndex() == null || c3d.getCardIndex().getCardReference() == null) {
+                rest.add(c3d);
+                continue;
+            }
+            Card ref = c3d.getCardIndex().getCardReference();
+            String key = (ref.canGuard() ? "G:" : "") + (ref.getColor() != null ? ref.getColor().toString() : "X") + ":" + ref.getLevel();
+            if (ref.canGuard() || seenKeys.add(key)) {
+                front.add(c3d);
+            } else {
+                rest.add(c3d);
+            }
+        }
+        front.addAll(rest);
+        return front;
     }
 
     private static boolean searchSubset(List<Card3D> candidates, int limit, int targetSize, int start,

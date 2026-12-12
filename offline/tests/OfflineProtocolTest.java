@@ -619,6 +619,132 @@ public final class OfflineProtocolTest {
             assertTrue(discRqxH.getDataArgument(1).startsWith(guestDiscCard.id + "~"),
                     "Post-SELCH ActionDiscard RQX carries guest card token: " + discRqxH.getDataArgument(1));
 
+            // 11p. Regression test for ActionLook on an empty zone (0 Life Cloth, e.g. Remember//Memoria @A)
+            //      Both viewer and opponent MUST receive "0" (never "1~LC", which causes Optional.of(null) NPE!).
+            st.getPlayer(1).lifeCloth.clear();
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "1170", "ActionLook", "tp=1", "tc=8", "hint=LOOK;1;LC;TOP;1"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "1170", "ActionLook", "tp=1", "tc=8", "hint=LOOK;1;LC;TOP;1"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1170", "ActionLook"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1170", "ActionLook"));
+            PacketParser lookEmptyG = recvToken(guestSock, "RQX");
+            PacketParser lookEmptyH = recvToken(hostSock, "RQX");
+            assertEquals("1170", lookEmptyG.getDataArgument(0), "Empty LC ActionLook Guest RQX order=1170");
+            assertEquals("0", lookEmptyG.getDataArgument(1), "Empty LC ActionLook Guest (viewer) MUST receive 0");
+            assertEquals("1170", lookEmptyH.getDataArgument(0), "Empty LC ActionLook Host RQX order=1170");
+            assertEquals("0", lookEmptyH.getDataArgument(1), "Empty LC ActionLook Host (opponent) MUST receive 0");
+
+            // 11q. Regression test for multi-card ActionDiscard.listCards via META|CARD_HINT_LIST (G2 Tamago / G4 Deus fix!)
+            AuthoritativeGameState.CardRecord gDisc1 = st.getPlayer(1).hand.get(0);
+            AuthoritativeGameState.CardRecord gDisc2 = st.getPlayer(1).hand.get(1);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "1175", "ActionDiscard", "tp=0", "tc=6", "cid=0", "loc=", "owner=-1"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1175", "ActionDiscard"));
+            Thread.sleep(20);
+            String item1 = gDisc1.id + "~H~1~" + gDisc1.imageSet;
+            String item2 = gDisc2.id + "~H~1~" + gDisc2.imageSet;
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "CARD_HINT_LIST", "1175", item1, item2));
+            PacketParser multiDiscRqxH = recvToken(hostSock, "RQX");
+            assertEquals("1175", multiDiscRqxH.getDataArgument(0), "Multi-card ActionDiscard RQX order=1175");
+            assertEquals(3, multiDiscRqxH.getDataArgsNum(), "Multi-card ActionDiscard RQX carries order + 2 full tokens");
+            assertTrue(multiDiscRqxH.getDataArgument(1).startsWith(gDisc1.id + "~") && multiDiscRqxH.getDataArgument(1).endsWith("~H"),
+                    "Multi-card ActionDiscard arg[1] is fullToken ~H: " + multiDiscRqxH.getDataArgument(1));
+            assertTrue(multiDiscRqxH.getDataArgument(2).startsWith(gDisc2.id + "~") && multiDiscRqxH.getDataArgument(2).endsWith("~H"),
+                    "Multi-card ActionDiscard arg[2] is fullToken ~H: " + multiDiscRqxH.getDataArgument(2));
+
+            // 11q2. Same multi-card ActionDiscard when CARD_HINT_LIST arrives BEFORE opponent's RQ (the exact live G2/G4 race order!)
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "CARD_HINT_LIST", "1176", item1, item2));
+            Thread.sleep(20);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "1176", "ActionDiscard", "tp=0", "tc=6", "cid=0", "loc=", "owner=-1"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1176", "ActionDiscard"));
+            PacketParser multiDiscPreRqxH = recvToken(hostSock, "RQX");
+            assertEquals("1176", multiDiscPreRqxH.getDataArgument(0), "Pre-hinted ActionDiscard RQX order=1176");
+            assertEquals(3, multiDiscPreRqxH.getDataArgsNum(), "Pre-hinted ActionDiscard RQX carries order + 2 full tokens");
+            assertTrue(multiDiscPreRqxH.getDataArgument(1).startsWith(gDisc1.id + "~") && multiDiscPreRqxH.getDataArgument(1).endsWith("~H"),
+                    "Pre-hinted ActionDiscard arg[1] is fullToken ~H: " + multiDiscPreRqxH.getDataArgument(1));
+
+            // 11r. Regression test for ENDCUT immediate ENDCUTX + delayed ENDCUT opponent push (G5 Cut-In localhost race fix)
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("ENDCUT", GameSession.GUEST_KEY, "1180"));
+            PacketParser endcutxG = recvToken(guestSock, "ENDCUTX");
+            PacketParser endcutH = recvToken(hostSock, "ENDCUT");
+            assertEquals("1180", endcutxG.getDataArgument(0), "Guest gets ENDCUTX order=1180");
+            assertEquals("1180", endcutH.getDataArgument(0), "Host gets delayed ENDCUT push order=1180");
+            assertEquals("!1", endcutH.getDataArgument(1), "Host ENDCUT push carries !1");
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RRX", GameSession.HOST_KEY, "1180"));
+
+            // 11s. Regression test for eager SELC token expansion BEFORE chooser races ahead with META|MOVE (O -> R)
+            AuthoritativeGameState.CardRecord lookedCard = st.getPlayer(0).hand.get(0);
+            lookedCard.zone = "O";
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("SELC", GameSession.HOST_KEY, "1185", String.valueOf(lookedCard.id)));
+            PacketParser selcxRace = recvToken(hostSock, "SELCX");
+            assertEquals("1185", selcxRace.getDataArgument(0), "Host gets SELCX for order 1185");
+            // Host immediately races ahead and reveals card (O -> R) BEFORE Guest sends RQ#1185!
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "MOVE", String.valueOf(lookedCard.id), "O", "R"));
+            Thread.sleep(20);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1185", "ActionPlayerChoiceCard"));
+            PacketParser raceRqxG = recvToken(guestSock, "RQX");
+            assertEquals("1185", raceRqxG.getDataArgument(0), "Guest receives RQX order=1185 after chooser raced ahead");
+            assertTrue(raceRqxG.getDataArgument(1).startsWith(lookedCard.id + "~") && raceRqxG.getDataArgument(1).endsWith("~O"),
+                    "Guest RQX MUST still carry eagerly-expanded ~O token even after META|MOVE O->R: " + raceRqxG.getDataArgument(1));
+
+            // 11t. Regression test for selecting the same LOOKED ("O") card twice before it leaves "O" (Batch 1 G6/G12 fix):
+            //      First SELC expands to id~img~O; second SELC while still in "O" MUST send plain id (avoiding
+            //      RandomizedPrivateCardResolver Index -1 crash); after moving O->D->O it expands to ~O again!
+            AuthoritativeGameState.CardRecord lookTwice = st.getPlayer(0).hand.get(1);
+            lookTwice.zone = "O";
+            lookTwice.revealedToOpponentInZone = null;
+            String exp1 = st.expandTokenForOpponent(String.valueOf(lookTwice.id));
+            String exp2 = st.expandTokenForOpponent(String.valueOf(lookTwice.id));
+            assertTrue(exp1.startsWith(lookTwice.id + "~") && exp1.endsWith("~O"),
+                    "First LOOKED expansion returns fullToken ~O: " + exp1);
+            assertEquals(String.valueOf(lookTwice.id), exp2,
+                    "Second LOOKED expansion while still in O returns plain id (no duplicate ~O crash)");
+            st.syncCardLocation(lookTwice.id, "O", "D");
+            st.syncCardLocation(lookTwice.id, "D", "O");
+            String exp3 = st.expandTokenForOpponent(String.valueOf(lookTwice.id));
+            assertTrue(exp3.startsWith(lookTwice.id + "~") && exp3.endsWith("~O"),
+                    "After leaving and re-entering O, expansion returns fullToken ~O again: " + exp3);
+
+            // 11u. Regression test for both-players RQ|ActionEnerCharge fallback when last deck card is in REVEALED (Batch 2 G24 fix)
+            AuthoritativeGameState.CardRecord revDeckTop = st.popCard(1, "D", true);
+            revDeckTop.originZone = "D";
+            revDeckTop.zone = "R";
+            st.getPlayer(1).revealed.add(revDeckTop);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "1190", "ActionEnerCharge", "tp=1", "tc=12"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "1190", "ActionEnerCharge", "tp=1", "tc=12"));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1190", "ActionEnerCharge"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1190", "ActionEnerCharge"));
+            PacketParser ecRevH = recvToken(hostSock, "RQX");
+            PacketParser ecRevG = recvToken(guestSock, "RQX");
+            assertEquals("1190", ecRevH.getDataArgument(0), "Both-RQ ActionEnerCharge Host RQX order=1190");
+            assertEquals(String.valueOf(revDeckTop.id), ecRevH.getDataArgument(1), "Both-RQ ActionEnerCharge pops REVEALED deck top as plain id");
+            assertEquals("1190", ecRevG.getDataArgument(0), "Both-RQ ActionEnerCharge Guest RQX order=1190");
+            assertEquals(String.valueOf(revDeckTop.id), ecRevG.getDataArgument(1), "Both-RQ ActionEnerCharge Guest receives same plain id");
+
+            // 11v. Regression test for Hanare Luminous Crush override -> new ActionTrash(dummy LC CardIndex, cid=0, loc=LC) (Batch 3 G25 fix)
+            int lcCountBefore = st.getPlayer(0).lifeCloth.size();
+            assertTrue(lcCountBefore > 0, "Host has Life Cloth for Hanare Luminous override test");
+            AuthoritativeGameState.CardRecord expectedTopLc = st.peekCard(0, "LC", true, 0);
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "ACT", "1195", "ActionTrash", "tp=1", "tc=8", "cid=0", "loc=LC", "owner=0", "zidx=" + (lcCountBefore - 1), "zsize=" + lcCountBefore));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "ACT", "1195", "ActionTrash", "tp=1", "tc=8", "cid=0", "loc=LC", "owner=0", "zidx=" + (lcCountBefore - 1), "zsize=" + lcCountBefore));
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.HOST_KEY, "1195", "ActionTrash"));
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("RQ", GameSession.GUEST_KEY, "1195", "ActionTrash"));
+            PacketParser hanareH = recvToken(hostSock, "RQX");
+            PacketParser hanareG = recvToken(guestSock, "RQX");
+            assertEquals("1195", hanareH.getDataArgument(0), "Hanare override ActionTrash Host RQX order=1195");
+            assertEquals(expectedTopLc.shortToken(), hanareH.getDataArgument(1), "Hanare override ActionTrash Host gets shortToken of top LC");
+            assertEquals(expectedTopLc.shortToken(), hanareG.getDataArgument(1), "Hanare override ActionTrash Guest gets same shortToken");
+            assertEquals(lcCountBefore - 1, st.getPlayer(0).lifeCloth.size(), "Hanare override popped top LC from authoritative state");
+            assertEquals("T", expectedTopLc.zone, "Hanare override moved top LC to Trash zone");
+
+            // 11w. Regression test for owner-only META|MOVE (Batch 4 G44 Layla/Machina fix):
+            //      Non-owner HOST sending a stale META|MOVE for Guest's card MUST NOT overwrite Guest's "O" zone!
+            AuthoritativeGameState.CardRecord guestLookCard = st.getPlayer(1).hand.get(0);
+            send(guestSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.GUEST_KEY, "MOVE", String.valueOf(guestLookCard.id), "T", "O"));
+            Thread.sleep(20);
+            assertEquals("O", guestLookCard.zone, "Guest owner META|MOVE sets card zone to O");
+            send(hostSock, localhost, testGamePort, PacketUtil.buildPacketArgs("META", GameSession.HOST_KEY, "MOVE", String.valueOf(guestLookCard.id), "O", "T"));
+            Thread.sleep(20);
+            assertEquals("O", guestLookCard.zone, "Non-owner HOST stale META|MOVE MUST NOT overwrite Guest card zone!");
+
             // 12. Regression test for Surrender (GG -> sender gets GGX$!1|0, opponent gets GG$0|1|1)
             send(guestSock, localhost, testGamePort, PacketUtil.buildPacket("GG", GameSession.GUEST_KEY));
             PacketParser ggxG = recvToken(guestSock, "GGX");
