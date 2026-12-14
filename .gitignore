@@ -5,6 +5,7 @@
 !.gitignore
 !LICENSE
 !README.md
+!README.th.md
 !LAUNCH_OFFLINE_2P.bat
 !offline/
 offline/*
