@@ -1313,6 +1313,11 @@ public final class OfflineAiTest {
         assertTrue(cleaned.contains("[Act]") && cleaned.contains("[B]") && cleaned.contains("[SongFrag]") && !cleaned.contains("@["),
                 "cleanCardTextForPrompt strips Open!batoru markup cleanly: " + cleaned);
 
+        // 5. Life Burst marker is "~#" (NOT "@B") in Open!batoru card text
+        String lbCleaned = AiAbilityClassifier.cleanCardTextForPrompt("@A #D: Look at the top card.~#Choose one -- $$1 Draw a card.", 120);
+        assertTrue(lbCleaned.contains("[LB]") && !lbCleaned.contains("~#"),
+                "cleanCardTextForPrompt maps Life Burst marker ~# to [LB]: " + lbCleaned);
+
         System.out.println("[PASS] testUniversalMechanicsAndMainPhaseShield");
     }
 

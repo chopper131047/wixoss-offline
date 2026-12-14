@@ -1208,12 +1208,12 @@ public final class AiBoardEvaluator {
     public static boolean isRecollectOnlyDescription(String rawDesc) {
         if (rawDesc == null) return false;
         String s = rawDesc.trim();
-        // Strip leading ability type/limit markers such as @A, @E, @U, @C, @B, $T1, $T2, @0, colons, spaces
+        // Strip leading ability type/limit markers such as @A, @E, @U, @C, $T1, $T2, @0, colons, spaces
         boolean changed = true;
         while (changed && !s.isEmpty()) {
             changed = false;
             if (s.startsWith("@A") || s.startsWith("@E") || s.startsWith("@U")
-                    || s.startsWith("@C") || s.startsWith("@B") || s.startsWith("@0")
+                    || s.startsWith("@C") || s.startsWith("@0")
                     || s.startsWith("@>")) {
                 s = s.substring(2).trim();
                 changed = true;

@@ -624,7 +624,7 @@ public final class AiAbilityClassifier {
                 .replace("@E", "[Enter]")
                 .replace("@U", "[Auto]")
                 .replace("@C", "[Const]")
-                .replace("@B", "[LB]")
+                .replace("~#", "[LB] ") // Life Burst marker is "~#" in Open!batoru card text (there is no "@B" token)
                 .replace("@>", " ")
                 .replace("@@", " ")
                 .replace("@0", " ")
