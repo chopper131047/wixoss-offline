@@ -3,13 +3,13 @@ package offline.ai;
 import offline.ai.AiDeckPlaybook.ArtsTimingRole;
 import offline.ai.AiDeckPlaybook.DeckMechanic;
 import offline.ai.AiDeckPlaybook.PlaybookSource;
+import offline.common.JsonUtil;
 import offline.common.OfflineConfig;
 import offline.server.DeckFileLoader;
 import open.batoru.data.Card;
 import open.batoru.data.CardConst.CardColor;
 import open.batoru.data.CardConst.CardType;
 import open.batoru.data.CardConst.UseTiming;
-import open.batoru.data.CardDataSIGNIClass;
 import open.batoru.data.CardLoader;
 
 import java.net.URI;
@@ -444,7 +444,7 @@ public final class AiDeckAnalyzer {
 
     public static String buildAnalysisRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt) {
         StringBuilder sb = new StringBuilder(1024);
-        sb.append("{\"model\":\"").append(escapeJson(model)).append("\",")
+        sb.append("{\"model\":\"").append(JsonUtil.escape(model)).append("\",")
           .append("\"temperature\":0.1,")
           .append("\"max_tokens\":300,");
         if (LlmDecisionProvider.isOllamaEndpoint(endpointUrl)) {
@@ -462,8 +462,8 @@ public final class AiDeckAnalyzer {
             sb.append("\"response_format\":{\"type\":\"json_object\"},");
         }
         sb.append("\"messages\":[")
-          .append("{\"role\":\"system\",\"content\":\"").append(escapeJson(systemPrompt)).append("\"},")
-          .append("{\"role\":\"user\",\"content\":\"").append(escapeJson(userPrompt)).append("\"}")
+          .append("{\"role\":\"system\",\"content\":\"").append(JsonUtil.escape(systemPrompt)).append("\"},")
+          .append("{\"role\":\"user\",\"content\":\"").append(JsonUtil.escape(userPrompt)).append("\"}")
           .append("]}");
         return sb.toString();
     }
@@ -741,25 +741,6 @@ public final class AiDeckAnalyzer {
             return c.getName().trim();
         }
         return fallback != null ? fallback : "Card";
-    }
-
-    private static String escapeJson(String s) {
-        if (s == null) return "";
-        StringBuilder sb = new StringBuilder(s.length() + 16);
-        for (int i = 0; i < s.length(); i++) {
-            char ch = s.charAt(i);
-            switch (ch) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default:
-                    if (ch >= 0x20) sb.append(ch);
-                    break;
-            }
-        }
-        return sb.toString();
     }
 
     private AiDeckAnalyzer() {}

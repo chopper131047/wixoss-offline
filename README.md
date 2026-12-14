@@ -55,7 +55,7 @@ An unofficial, 100% offline add-on for **[Open!batoru](https://open.batoru.moe/)
    - Select **LLM Hybrid** in the launcher, click **Detect / Test**, and optionally click **Analyze AI Deck** (otherwise it auto-analyzes once before the match starts and caches the playbook permanently).
 6. *(Online mode)* Your original `LAUNCH.bat` and `OpenBatoru.jar` remain completely untouched.
 
-> **Security Note:** If you enter an API key in the launcher's LLM Hybrid settings, it is saved locally in `offline/launcher.properties` (ignored by `.gitignore`). Do not share your `offline/launcher.properties` file.
+> **Security Note:** If you enter an API key in the launcher's LLM Hybrid settings, it is saved locally in `offline/launcher.cfg` (ignored by `.gitignore`). Do not share your `offline/launcher.cfg` file.
 
 ---
 
@@ -64,6 +64,7 @@ An unofficial, 100% offline add-on for **[Open!batoru](https://open.batoru.moe/)
 - **Format Coverage:** Heavily stress-tested on **DIVA** format (97 decks). **Key** and **All-Star** formats are supported, though rare legacy overlays/mechanics are less extensively tested.
 - **Replays:** Automatic `.replay` file export from offline matches is not yet implemented.
 - **Bug Reports:** If you encounter a stall, desync, or odd AI play, please share the deck(s) used and the logs in `offline/logs/` (`stdout_guest.log`, `stdout_host.log`, `stdout_server.log`).
+- **Code Structure:** See [ARCHITECTURE.md](ARCHITECTURE.md) ([ภาษาไทย](ARCHITECTURE.th.md)) for a complete diagram and file-by-file breakdown.
 
 ---
 
@@ -75,7 +76,7 @@ Build `offline/build/offline-agent.jar` manually from the Open!batoru root direc
 offline\build.bat
 ```
 
-Run both automated test suites in PowerShell (`OfflineAiTest` — 221 assertions, `OfflineProtocolTest` — 225 assertions):
+Run both automated test suites in PowerShell (`OfflineAiTest` — 223 assertions, `OfflineProtocolTest` — 225 assertions):
 
 ```powershell
 ./jdk/bin/javac.exe -encoding UTF-8 --add-exports 'java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED' --module-path "./jdk/jfx/lib" --add-modules javafx.controls,javafx.fxml,javafx.graphics,javafx.media,javafx.base,java.net.http -cp "OpenBatoru.jar;offline/build/offline-agent.jar" -d "offline/build/test-classes" "offline/tests/OfflineAiTest.java" "offline/tests/OfflineProtocolTest.java"

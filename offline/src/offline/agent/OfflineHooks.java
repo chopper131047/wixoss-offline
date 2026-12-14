@@ -208,6 +208,7 @@ public final class OfflineHooks {
             game.setGameState(GameState.CONNECTING);
 
             System.out.println("[OfflineHooks] autoStartOfflineGame starting for role=" + roleStr + ", portOffset=" + portOffset);
+            @SuppressWarnings("deprecation") // Upstream Open!batoru API uses RunnableConnection for game socket handshake
             RunnableConnection conn = new RunnableConnection(
                     () -> new GameSendPlayerConnectAttempt(game.getGameServerPortOffset()),
                     (DatagramSocket socket, PacketParser pp, RunnableConnection.ResponseStatus status) -> {

@@ -27,6 +27,7 @@ import offline.ai.AiTurnLookahead.TurnPlan;
 import offline.ai.HeuristicDecisionProvider;
 import offline.ai.LlmDecisionProvider;
 import offline.ai.LlmDecisionProvider.LlmChoiceResult;
+import offline.common.JsonUtil;
 import offline.server.DeckFileLoader;
 import open.batoru.core.gameplay.GameConst.CardLocation;
 import open.batoru.core.gameplay.GameConst.GamePhase;
@@ -41,11 +42,9 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 
 /**
  * Unit tests for Phase 2 Tactical Heuristic AI (AiBoardEvaluator, HeuristicDecisionProvider, AiBoardSnapshot JSON).
@@ -93,6 +92,7 @@ public final class OfflineAiTest {
         testCardTextPromptAndOverlayLlmSchemas();
         testEmblemArtsFirstPlayAndDefenseArtsAttackGuard();
         testCompactJsonSerialization();
+        testJsonUtil();
 
         System.out.println("============================================");
         System.out.println("ALL AI UNIT TESTS PASSED (" + assertions + " assertions)!");
@@ -1529,5 +1529,12 @@ public final class OfflineAiTest {
                 "Invitation to Beauty's Exhibition PLAYED when ownTrashCount >= 2");
 
         System.out.println("[PASS] testEmblemArtsFirstPlayAndDefenseArtsAttackGuard");
+    }
+
+    private static void testJsonUtil() {
+        assertEquals("", JsonUtil.escape(null), "JsonUtil.escape(null)");
+        assertEquals("a\\\"b\\\\c\\nd\\re\\tf", JsonUtil.escape("a\"b\\c\nd\re\tf\u0001"),
+                "JsonUtil.escape handles quotes, backslashes, whitespace, and control chars");
+        System.out.println("[PASS] testJsonUtil");
     }
 }

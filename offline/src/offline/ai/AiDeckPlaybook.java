@@ -1,5 +1,7 @@
 package offline.ai;
 
+import offline.common.JsonUtil;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -272,12 +274,12 @@ public final class AiDeckPlaybook {
     public String toJson() {
         StringBuilder sb = new StringBuilder(1024);
         sb.append("{\n");
-        sb.append("  \"deckHash\": \"").append(escapeJson(deckHash)).append("\",\n");
-        sb.append("  \"lrigName\": \"").append(escapeJson(lrigName)).append("\",\n");
-        sb.append("  \"archetype\": \"").append(escapeJson(archetype)).append("\",\n");
-        sb.append("  \"gameplan\": \"").append(escapeJson(gameplan)).append("\",\n");
+        sb.append("  \"deckHash\": \"").append(JsonUtil.escape(deckHash)).append("\",\n");
+        sb.append("  \"lrigName\": \"").append(JsonUtil.escape(lrigName)).append("\",\n");
+        sb.append("  \"archetype\": \"").append(JsonUtil.escape(archetype)).append("\",\n");
+        sb.append("  \"gameplan\": \"").append(JsonUtil.escape(gameplan)).append("\",\n");
         sb.append("  \"source\": \"").append(source.name()).append("\",\n");
-        sb.append("  \"modelUsed\": \"").append(escapeJson(modelUsed)).append("\",\n");
+        sb.append("  \"modelUsed\": \"").append(JsonUtil.escape(modelUsed)).append("\",\n");
         sb.append("  \"combos\": ").append(stringListToJson(combos)).append(",\n");
         List<String> mechNames = new ArrayList<>();
         for (DeckMechanic m : detectedMechanics) mechNames.add(m.name());
@@ -290,7 +292,7 @@ public final class AiDeckPlaybook {
         int i = 0;
         for (Map.Entry<String, ArtsTimingRole> e : artsTimingHints.entrySet()) {
             if (i > 0) sb.append(", ");
-            sb.append("\"").append(escapeJson(e.getKey())).append("\": \"").append(e.getValue().name()).append("\"");
+            sb.append("\"").append(JsonUtil.escape(e.getKey())).append("\": \"").append(e.getValue().name()).append("\"");
             i++;
         }
         sb.append("}\n}\n");
@@ -481,28 +483,9 @@ public final class AiDeckPlaybook {
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < items.size(); i++) {
             if (i > 0) sb.append(", ");
-            sb.append("\"").append(escapeJson(items.get(i))).append("\"");
+            sb.append("\"").append(JsonUtil.escape(items.get(i))).append("\"");
         }
         sb.append("]");
-        return sb.toString();
-    }
-
-    private static String escapeJson(String s) {
-        if (s == null) return "";
-        StringBuilder sb = new StringBuilder(s.length() + 8);
-        for (int i = 0; i < s.length(); i++) {
-            char ch = s.charAt(i);
-            switch (ch) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default:
-                    if (ch >= 0x20) sb.append(ch);
-                    break;
-            }
-        }
         return sb.toString();
     }
 

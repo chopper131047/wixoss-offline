@@ -181,7 +181,7 @@ public final class AuthoritativeGameState {
      * and returns SELCX args for [ROLE_HOST] and [ROLE_GUEST].
      */
     public synchronized List<String>[] resolveMulligan(List<Integer> hostMullIds, List<Integer> guestMullIds) {
-        @SuppressWarnings("unchecked")
+        @SuppressWarnings({"unchecked", "rawtypes"})
         List<String>[] res = new List[2];
         if (mulliganResolved) {
             return res;

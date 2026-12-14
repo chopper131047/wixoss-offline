@@ -2,6 +2,7 @@ package offline.ai;
 
 import offline.ai.AiAbilityClassifier.AbilityProfile;
 import offline.ai.AiDecisionProvider.AiCardOption;
+import offline.common.JsonUtil;
 import offline.common.OfflineConfig;
 import offline.server.DeckFileLoader;
 import open.batoru.catalog.description.DescriptionParser;
@@ -714,7 +715,7 @@ public final class AiStateSerializer {
                     if (i > 0) sb.append(",");
                     AiCardOption hc = ownHandCards.get(i);
                     String tag = hc.name + (hc.isServant ? "(Guard)" : (hc.level > 0 ? (" Lv" + hc.level) : ""));
-                    sb.append("\"").append(escapeJson(tag)).append("\"");
+                    sb.append("\"").append(JsonUtil.escape(tag)).append("\"");
                 }
                 sb.append("]");
             }
@@ -723,7 +724,7 @@ public final class AiStateSerializer {
                 int maxA = Math.min(6, ownLrigDeckArts.size());
                 for (int i = 0; i < maxA; i++) {
                     if (i > 0) sb.append(",");
-                    sb.append("\"").append(escapeJson(ownLrigDeckArts.get(i).compactLabel)).append("\"");
+                    sb.append("\"").append(JsonUtil.escape(ownLrigDeckArts.get(i).compactLabel)).append("\"");
                 }
                 sb.append("]");
             }
@@ -747,7 +748,7 @@ public final class AiStateSerializer {
                 LaneSnapshot l = lanes.get(i);
                 sb.append("{\"pos\":\"").append(l.pos.name()).append("\",\"occ\":").append(l.occupied);
                 if (l.occupied) {
-                    sb.append(",\"name\":\"").append(escapeJson(l.name)).append("\"")
+                    sb.append(",\"name\":\"").append(JsonUtil.escape(l.name)).append("\"")
                       .append(",\"lv\":").append(l.level)
                       .append(",\"pwr\":").append((int) l.power)
                       .append(",\"down\":").append(l.downed);
@@ -762,11 +763,6 @@ public final class AiStateSerializer {
             }
             sb.append("]");
             return sb.toString();
-        }
-
-        private static String escapeJson(String s) {
-            if (s == null) return "";
-            return s.replace("\\", "\\\\").replace("\"", "\\\"");
         }
     }
 

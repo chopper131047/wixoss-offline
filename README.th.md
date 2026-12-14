@@ -55,7 +55,7 @@
    - เลือก **LLM Hybrid** ใน Launcher กด **Detect / Test** และสามารถกด **Analyze AI Deck** ล่วงหน้าได้ (หากไม่กด ระบบจะวิเคราะห์ให้อัตโนมัติ 1 ครั้งก่อนเริ่มเกมและบันทึกแคชไว้ถาวร)
 6. *(โหมดออนไลน์ปกติ)* ไฟล์ `LAUNCH.bat` และ `OpenBatoru.jar` เดิมของคุณจะไม่ถูกแตะต้อง สามารถเข้าเล่นออนไลน์ตามปกติได้ตลอดเวลา
 
-> **หมายเหตุด้านความปลอดภัย:** หากคุณกรอก API Key ในตั้งค่า LLM Hybrid ค่าดังกล่าวจะถูกบันทึกไว้เฉพาะในเครื่องของคุณที่ไฟล์ `offline/launcher.properties` (ถูกตั้งไม่ให้ส่งขึ้น Git ไว้ใน `.gitignore` แล้ว) ห้ามแชร์ไฟล์ `offline/launcher.properties` ให้ผู้อื่น
+> **หมายเหตุด้านความปลอดภัย:** หากคุณกรอก API Key ในตั้งค่า LLM Hybrid ค่าดังกล่าวจะถูกบันทึกไว้เฉพาะในเครื่องของคุณที่ไฟล์ `offline/launcher.cfg` (ถูกตั้งไม่ให้ส่งขึ้น Git ไว้ใน `.gitignore` แล้ว) ห้ามแชร์ไฟล์ `offline/launcher.cfg` ให้ผู้อื่น
 
 ---
 
@@ -64,6 +64,7 @@
 - **การรองรับฟอร์แมต:** ผ่านการทดสอบอย่างหนักบนฟอร์แมต **DIVA** (97 เด็ค) ส่วนฟอร์แมต **Key** และ **All-Star** สามารถเล่นได้ แต่อาจยังมีหน้าต่าง Overlay หรือเมคานิคเก่าที่ยังไม่ได้ทดสอบครอบคลุมทั้งหมด
 - **ไฟล์ Replay:** ยังไม่มีระบบบันทึกไฟล์ `.replay` อัตโนมัติจากแมตช์ออฟไลน์
 - **การแจ้งบัค:** หากพบอาการเกมค้าง, Desync หรือ AI เล่นผิดปกติ สามารถส่งชื่อเด็คที่ใช้พร้อมไฟล์ Log ใน `offline/logs/` (`stdout_guest.log`, `stdout_host.log`, `stdout_server.log`) มาได้เลย
+- **โครงสร้างโค้ด:** ดูแผนผังสถาปัตยกรรมและคำอธิบายหน้าที่ของทุกไฟล์ได้ที่ [ARCHITECTURE.th.md](ARCHITECTURE.th.md) ([English](ARCHITECTURE.md))
 
 ---
 
@@ -75,7 +76,7 @@
 offline\build.bat
 ```
 
-รันชุดทดสอบอัตโนมัติทั้ง 2 ชุดใน PowerShell (`OfflineAiTest` — 221 รายการ, `OfflineProtocolTest` — 225 รายการ):
+รันชุดทดสอบอัตโนมัติทั้ง 2 ชุดใน PowerShell (`OfflineAiTest` — 223 รายการ, `OfflineProtocolTest` — 225 รายการ):
 
 ```powershell
 ./jdk/bin/javac.exe -encoding UTF-8 --add-exports 'java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED' --module-path "./jdk/jfx/lib" --add-modules javafx.controls,javafx.fxml,javafx.graphics,javafx.media,javafx.base,java.net.http -cp "OpenBatoru.jar;offline/build/offline-agent.jar" -d "offline/build/test-classes" "offline/tests/OfflineAiTest.java" "offline/tests/OfflineProtocolTest.java"

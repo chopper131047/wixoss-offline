@@ -19,6 +19,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import static offline.server.GameSessionModels.*;
+
 /**
  * Handles a 2-player offline match over UDP on port 42007 + portOffset,
  * plus sideband META packets on port 42099.
@@ -71,7 +73,7 @@ public final class GameSession {
     private final Set<Integer> waitingOpenLrigRoles = Collections.synchronizedSet(new HashSet<>());
 
     /** Mulligan (Order 3) selections per role. */
-    @SuppressWarnings("unchecked")
+    @SuppressWarnings({"unchecked", "rawtypes"})
     private final List<Integer>[] mulliganPicks = new List[2];
 
     /** Paired manual choices: orderId -> ChoiceSubmission. */
@@ -92,111 +94,6 @@ public final class GameSession {
     /** Deduplicate shuffle META notifications within short window. */
     private volatile long lastShuffleSeqTime = 0L;
     private volatile String lastShuffleKey = "";
-
-    private static final class PushEntry {
-        final int targetRole;
-        final int orderId;
-        final String wirePacket;
-        int retriesLeft = 8;
-
-        PushEntry(int targetRole, int orderId, String wirePacket) {
-            this.targetRole = targetRole;
-            this.orderId = orderId;
-            this.wirePacket = wirePacket;
-        }
-    }
-
-    private static final class ActionMeta {
-        final int orderId;
-        final String actionName;
-        final int turnPlayerId;
-        final int turnCount;
-        final String hint;
-        final int role;
-        final int cid;
-        final String loc;
-        final int owner;
-        final int zidx;
-        final int zsize;
-        final int winner;
-
-        ActionMeta(int orderId, String actionName, int turnPlayerId, int turnCount,
-                   String hint, int role, int cid, String loc, int owner, int zidx, int zsize, int winner) {
-            this.orderId = orderId;
-            this.actionName = actionName;
-            this.turnPlayerId = turnPlayerId;
-            this.turnCount = turnCount;
-            this.hint = hint;
-            this.role = role;
-            this.cid = cid;
-            this.loc = loc;
-            this.owner = owner;
-            this.zidx = zidx;
-            this.zsize = zsize;
-            this.winner = winner;
-        }
-    }
-
-    private static final class DinfoMeta {
-        final int roleId;
-        final int numToRequest;
-        final String position;
-        List<AuthoritativeGameState.CardRecord> snapshot;
-
-        DinfoMeta(int roleId, int numToRequest, String position) {
-            this.roleId = roleId;
-            this.numToRequest = numToRequest;
-            this.position = position;
-        }
-    }
-
-    private static final class CardHintMeta {
-        final int cid;
-        final String loc;
-        final int owner;
-
-        CardHintMeta(int cid, String loc, int owner) {
-            this.cid = cid;
-            this.loc = loc != null ? loc : "";
-            this.owner = owner;
-        }
-    }
-
-    private static final class ChoiceSubmission {
-        final int chooserRole;
-        final String token;
-        final List<String> rawArgs; // args after keyHash and orderId
-        final List<String> expandedArgs; // eagerly expanded hidden-zone tokens at submission time
-
-        ChoiceSubmission(int chooserRole, String token, List<String> rawArgs, List<String> expandedArgs) {
-            this.chooserRole = chooserRole;
-            this.token = token;
-            this.rawArgs = rawArgs;
-            this.expandedArgs = expandedArgs;
-        }
-    }
-
-    private static final class WaitingRq {
-        final int requesterRole;
-        final int orderId;
-        final String actionName;
-
-        WaitingRq(int requesterRole, int orderId, String actionName) {
-            this.requesterRole = requesterRole;
-            this.orderId = orderId;
-            this.actionName = actionName;
-        }
-    }
-
-    private static final class ResolvedSharedResult {
-        final List<String> hostArgs;
-        final List<String> guestArgs;
-
-        ResolvedSharedResult(List<String> hostArgs, List<String> guestArgs) {
-            this.hostArgs = hostArgs;
-            this.guestArgs = guestArgs;
-        }
-    }
 
     public GameSession(int gamePort, int metaPort, AuthoritativeGameState state) {
         this.gamePort = gamePort;
@@ -653,37 +550,6 @@ public final class GameSession {
         System.out.println("[GameSession] Auto Lv0->Lv1 Grow at order=" + orderId + " for role=" + turnRole + ": " + oppTok);
         sendCached(turnRole, "RQX", orderId, Arrays.asList(String.valueOf(orderId), ownTok));
         sendCached(oppRole, "RQX", orderId, Arrays.asList(String.valueOf(orderId), oppTok));
-    }
-
-    private boolean canResolveViaCardHint(String actionName) {
-        return !isPairedChoiceAction(actionName) || "ActionDiscard".equals(actionName);
-    }
-
-    private boolean isPairedChoiceAction(String actionName) {
-        switch (actionName) {
-            case "ActionPlayerChoiceInteger":
-            case "ActionPlayerChoiceString":
-            case "ActionPlayerChoiceCard":
-            case "ActionPlayerChoiceCardSearch":
-            case "ActionPlayerChoiceZone":
-            case "ActionEffectDecideLifeBurst":
-            case "ActionEffectWaitReorder":
-            case "ActionEnerPay":
-            case "ActionGrow":
-            case "ActionExceed":
-            case "ActionDiscard":
-            case "ActionEnerCharge":
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    private boolean isUnpairedDeckAction(String actionName, ActionMeta meta) {
-        if ("ActionEnerCharge".equals(actionName) && meta != null && meta.hint != null && meta.hint.startsWith("ENER_CHARGE;")) {
-            return true;
-        }
-        return false;
     }
 
     private ResolvedSharedResult resolveAuthoritativeAction(int orderId, String actionName, int requesterRole, ActionMeta meta) {
@@ -1255,22 +1121,5 @@ public final class GameSession {
         if (HOST_KEY.equals(key)) return AuthoritativeGameState.ROLE_HOST;
         if (GUEST_KEY.equals(key)) return AuthoritativeGameState.ROLE_GUEST;
         return -1;
-    }
-
-    private static List<String> extractTailArgs(ParsedPacket pp, int startIdx) {
-        List<String> list = new ArrayList<>();
-        for (int i = startIdx; i < pp.argCount(); i++) {
-            list.add(pp.arg(i));
-        }
-        return list;
-    }
-
-    private static int parseIntSafe(String s, int fallback) {
-        if (s == null || s.isEmpty()) return fallback;
-        try {
-            return Integer.parseInt(s.trim());
-        } catch (NumberFormatException e) {
-            return fallback;
-        }
     }
 }
