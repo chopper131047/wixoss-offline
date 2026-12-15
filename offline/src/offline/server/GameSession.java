@@ -1,5 +1,6 @@
 package offline.server;
 
+import offline.common.OfflineConfig;
 import offline.common.PacketUtil;
 import offline.common.PacketUtil.ParsedPacket;
 
@@ -7,6 +8,7 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -95,10 +97,27 @@ public final class GameSession {
     private volatile long lastShuffleSeqTime = 0L;
     private volatile String lastShuffleKey = "";
 
+    /** Authoritative HOST-perspective replay recorder (auto-saved on game end). */
+    private final ReplayRecorder replayRecorder = new ReplayRecorder();
+    private volatile int lastKnownTurnCount = 1;
+    private volatile boolean autoSaveReplay = OfflineConfig.isAutoSaveReplay();
+
     public GameSession(int gamePort, int metaPort, AuthoritativeGameState state) {
         this.gamePort = gamePort;
         this.metaPort = metaPort;
         this.state = state;
+    }
+
+    public void configureReplay(String hostName, String guestName, int gameId, int playFormatId, Path outputDir) {
+        replayRecorder.configureMetadata(hostName, guestName, gameId, playFormatId, outputDir);
+    }
+
+    public void setAutoSaveReplay(boolean autoSaveReplay) {
+        this.autoSaveReplay = autoSaveReplay;
+    }
+
+    public ReplayRecorder getReplayRecorder() {
+        return replayRecorder;
     }
 
     public void start() throws Exception {
@@ -196,6 +215,9 @@ public final class GameSession {
                 }
             }
             ActionMeta incoming = new ActionMeta(orderId, actionName, tp, tc, hint, role, cid, loc, owner, zidx, zsize, winner);
+            if (tc > lastKnownTurnCount) {
+                lastKnownTurnCount = tc;
+            }
             // Prefer metadata that has a hint or explicit fields (or first received)
             actionMetas.merge(orderId, incoming, (oldVal, newVal) -> {
                 if (oldVal.hint == null && newVal.hint != null) return newVal;
@@ -378,8 +400,16 @@ public final class GameSession {
 
         // 4. Surrender: GG -> OverlayGameControls expects GGX with arg[0] = "!1", arg[1] = replayData ("0")
         if ("GG".equals(token)) {
-            sendCached(role, "GGX", 0, Arrays.asList("!1", "0"));
             int opp = 1 - role;
+            if (role == AuthoritativeGameState.ROLE_HOST) {
+                replayRecorder.recordPacket(0, "GG", Arrays.asList("0", "1", "1"));
+            } else {
+                replayRecorder.recordPacket(0, "GG", Arrays.asList("0", "1", "1"));
+            }
+            if (autoSaveReplay) {
+                replayRecorder.saveIfNeeded(state, lastKnownTurnCount, opp, 1);
+            }
+            sendCached(role, "GGX", 0, Arrays.asList("!1", "0"));
             pushToOpponent(opp, 0, "GG", Arrays.asList("0", "1", "1"));
             return;
         }
@@ -404,6 +434,9 @@ public final class GameSession {
         if (MANUAL_CHOICE_TOKENS.contains(token)) {
             int orderId = parseIntSafe(pp.arg(1), -1);
             List<String> payload = extractTailArgs(pp, 2);
+            if (role == AuthoritativeGameState.ROLE_HOST) {
+                replayRecorder.recordPacket(orderId, token, payload);
+            }
             handleManualChoice(role, token, orderId, payload);
             return;
         }
@@ -412,6 +445,9 @@ public final class GameSession {
         if (FREE_ACTION_TOKENS.contains(token)) {
             int orderId = parseIntSafe(pp.arg(1), -1);
             List<String> payload = extractTailArgs(pp, 2);
+            if (role == AuthoritativeGameState.ROLE_HOST) {
+                replayRecorder.recordPacket(orderId, token, payload);
+            }
             handleFreeAction(role, token, orderId, payload);
             return;
         }
@@ -423,8 +459,13 @@ public final class GameSession {
 
     private void fulfillOpenLRIG(int role) {
         String cacheKey = role + ":RQX:1";
-        String wire = responseCache.computeIfAbsent(cacheKey, k ->
-                PacketUtil.buildPacketList("RQX", state.buildOpenLRIGArgs(role)));
+        String wire = responseCache.computeIfAbsent(cacheKey, k -> {
+            List<String> args = state.buildOpenLRIGArgs(role);
+            if (role == AuthoritativeGameState.ROLE_HOST) {
+                replayRecorder.recordPacket(1, "RQX", args);
+            }
+            return PacketUtil.buildPacketList("RQX", args);
+        });
         sendWire(role, wire);
     }
 
@@ -457,6 +498,9 @@ public final class GameSession {
             ActionMeta endMeta = actionMetas.get(orderId);
             int winRole = (endMeta != null) ? endMeta.winner : -1;
             System.out.println("[GameSession] Game ended at order=" + orderId + " winnerRole=" + winRole + " (reportedBy=" + role + ")");
+            if (autoSaveReplay) {
+                replayRecorder.saveIfNeeded(state, lastKnownTurnCount, winRole, 0);
+            }
             sendCached(role, "RQX", orderId, Arrays.asList(String.valueOf(orderId), "!1"));
             return;
         }
@@ -1079,11 +1123,19 @@ public final class GameSession {
 
     private void sendCached(int role, String token, int orderId, List<String> args) {
         String key = role + ":" + token + ":" + orderId;
-        String wire = responseCache.computeIfAbsent(key, k -> PacketUtil.buildPacketList(token, args));
+        String wire = responseCache.computeIfAbsent(key, k -> {
+            if (role == AuthoritativeGameState.ROLE_HOST) {
+                replayRecorder.recordPacket(orderId, token, args);
+            }
+            return PacketUtil.buildPacketList(token, args);
+        });
         sendWire(role, wire);
     }
 
     private void pushToOpponent(int targetRole, int orderId, String token, List<String> args) {
+        if (targetRole == AuthoritativeGameState.ROLE_HOST) {
+            replayRecorder.recordPacket(orderId, token, args);
+        }
         String wire = PacketUtil.buildPacketList(token, args);
         pendingPushes.put(targetRole + ":" + orderId, new PushEntry(targetRole, orderId, wire));
         sendWire(targetRole, wire);

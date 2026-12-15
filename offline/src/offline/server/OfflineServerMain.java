@@ -20,6 +20,20 @@ public final class OfflineServerMain {
             String startingPlayerChoice,
             int portOffset,
             long seed) throws Exception {
+        startSession(hostDeckPath, guestDeckPath, startingPlayerChoice, portOffset, seed,
+                null, null, 1, 2);
+    }
+
+    public void startSession(
+            Path hostDeckPath,
+            Path guestDeckPath,
+            String startingPlayerChoice,
+            int portOffset,
+            long seed,
+            String hostName,
+            String guestName,
+            int gameId,
+            int playFormatId) throws Exception {
         DeckFileLoader.ParsedDeck hostDeck = DeckFileLoader.loadDeck(hostDeckPath);
         DeckFileLoader.ParsedDeck guestDeck = DeckFileLoader.loadDeck(guestDeckPath);
 
@@ -42,6 +56,9 @@ public final class OfflineServerMain {
         }
         int gamePort = OfflineConfig.PORT_GAME_BASE + portOffset;
         gameSession = new GameSession(gamePort, gamePort, state);
+        String hName = (hostName != null && !hostName.trim().isEmpty()) ? hostName.trim() : hostDeck.fileName;
+        String gName = (guestName != null && !guestName.trim().isEmpty()) ? guestName.trim() : guestDeck.fileName;
+        gameSession.configureReplay(hName, gName, gameId, playFormatId, Path.of("replays"));
         gameSession.start();
         System.out.println("[OfflineServerMain] Session ready! HOST=" + hostDeck.fileName
                 + " (LRIG=" + hostDeck.lrigDeck.size() + ", MAIN=" + hostDeck.mainDeck.size() + ")"

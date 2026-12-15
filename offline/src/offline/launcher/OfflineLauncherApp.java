@@ -9,6 +9,8 @@ import javafx.geometry.Rectangle2D;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonBar;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
@@ -44,6 +46,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.stream.Stream;
 
@@ -102,6 +105,7 @@ public final class OfflineLauncherApp extends Application {
     private OfflineServerMain activeServer;
     private Process p1Process;
     private Process p2Process;
+    private volatile boolean llmAutoCheckedOnShow = false;
     private int matchCounter = 0;
     private volatile boolean cardsReady = false;
 
@@ -398,42 +402,86 @@ public final class OfflineLauncherApp extends Application {
         boolean aiVsAi = isAiVsAiMode();
         boolean useLlm = isLlmHybridSelected();
         if (useLlm && (vsAi || aiVsAi)) {
-            List<Path> toAnalyze = new ArrayList<>();
-            if (aiVsAi && AiDeckAnalyzer.getCachedLlmPlaybookForDeckFile(d1) == null) {
-                toAnalyze.add(d1);
-            }
-            if ((vsAi || aiVsAi) && !toAnalyze.contains(d2) && AiDeckAnalyzer.getCachedLlmPlaybookForDeckFile(d2) == null) {
-                toAnalyze.add(d2);
-            }
-            if (!toAnalyze.isEmpty()) {
-                final String endpoint = llmEndpointField.getText().trim();
-                final String model = getSelectedLlmModel();
-                final String apiKey = llmApiKeyField.getText().trim();
-                startButton.setDisable(true);
-                llmAnalyzeBtn.setDisable(true);
-                statusLabel.setStyle("-fx-text-fill: #79c0ff; -fx-font-size: 12px;");
-                statusLabel.setText("Analyzing " + toAnalyze.size() + " AI deck(s) with " + model
-                        + " before starting match (first time only, cached afterward)...");
+            final String endpoint = llmEndpointField.getText().trim();
+            final String model = getSelectedLlmModel();
+            final String apiKey = llmApiKeyField.getText().trim();
+            startButton.setDisable(true);
+            llmAnalyzeBtn.setDisable(true);
+            statusLabel.setStyle("-fx-text-fill: #79c0ff; -fx-font-size: 12px;");
+            statusLabel.setText("Checking AI (LLM) connection...");
 
-                Thread t = new Thread(() -> {
-                    for (Path deckPath : toAnalyze) {
-                        AiDeckAnalyzer.loadOrSynthesizeBlocking(
-                                deckPath, endpoint, model, apiKey, OfflineConfig.DEFAULT_LLM_ANALYSIS_TIMEOUT_MS, false);
-                    }
-                    Platform.runLater(() -> {
+            Thread preflight = new Thread(() -> {
+                LlmCheckResult check = checkLlmAvailability(endpoint, model, apiKey, true);
+                Platform.runLater(() -> {
+                    if (check.status == LlmStatus.OK) {
+                        proceedWithLlmAnalysisOrLaunch(d1, d2, vsAi, aiVsAi, endpoint, model, apiKey);
+                    } else {
                         startButton.setDisable(false);
                         llmAnalyzeBtn.setDisable(false);
-                        updateDeckSummary(p1DeckCombo.getValue(), p1SummaryLabel);
-                        updateDeckSummary(p2DeckCombo.getValue(), p2SummaryLabel);
-                        launchMatchNow(d1, d2);
-                    });
-                }, "OfflineLauncher-PreGameAnalyze");
-                t.setDaemon(true);
-                t.start();
-                return;
-            }
+                        statusLabel.setStyle("-fx-text-fill: #f85149; -fx-font-size: 12px;");
+                        statusLabel.setText(check.message);
+
+                        Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
+                        alert.setTitle("AI (LLM) Not Connected");
+                        alert.setHeaderText("LLM AI is currently unavailable (" + check.status.name() + ")");
+                        alert.setContentText(check.message
+                                + "\n\nIf you continue, the AI will fall back to Heuristic AI only (without using " + model + ").");
+                        ButtonType cancelBtn = new ButtonType("Cancel (Start Ollama First)", ButtonBar.ButtonData.CANCEL_CLOSE);
+                        ButtonType continueBtn = new ButtonType("Continue with Heuristic AI", ButtonBar.ButtonData.OK_DONE);
+                        alert.getButtonTypes().setAll(cancelBtn, continueBtn);
+
+                        Optional<ButtonType> choice = alert.showAndWait();
+                        if (choice.isPresent() && choice.get() == continueBtn) {
+                            statusLabel.setStyle("-fx-text-fill: #d29922; -fx-font-size: 12px;");
+                            statusLabel.setText("LLM unavailable — starting match with Heuristic AI fallback.");
+                            launchMatchNow(d1, d2);
+                        }
+                    }
+                });
+            }, "OfflineLauncher-LlmPreflight");
+            preflight.setDaemon(true);
+            preflight.start();
+            return;
         }
 
+        launchMatchNow(d1, d2);
+    }
+
+    private void proceedWithLlmAnalysisOrLaunch(Path d1, Path d2, boolean vsAi, boolean aiVsAi,
+                                                String endpoint, String model, String apiKey) {
+        List<Path> toAnalyze = new ArrayList<>();
+        if (aiVsAi && AiDeckAnalyzer.getCachedLlmPlaybookForDeckFile(d1) == null) {
+            toAnalyze.add(d1);
+        }
+        if ((vsAi || aiVsAi) && !toAnalyze.contains(d2) && AiDeckAnalyzer.getCachedLlmPlaybookForDeckFile(d2) == null) {
+            toAnalyze.add(d2);
+        }
+        if (!toAnalyze.isEmpty()) {
+            startButton.setDisable(true);
+            llmAnalyzeBtn.setDisable(true);
+            statusLabel.setStyle("-fx-text-fill: #79c0ff; -fx-font-size: 12px;");
+            statusLabel.setText("Analyzing " + toAnalyze.size() + " AI deck(s) with " + model
+                    + " before starting match (first time only, cached afterward)...");
+
+            Thread t = new Thread(() -> {
+                for (Path deckPath : toAnalyze) {
+                    AiDeckAnalyzer.loadOrSynthesizeBlocking(
+                            deckPath, endpoint, model, apiKey, OfflineConfig.DEFAULT_LLM_ANALYSIS_TIMEOUT_MS, false);
+                }
+                Platform.runLater(() -> {
+                    startButton.setDisable(false);
+                    llmAnalyzeBtn.setDisable(false);
+                    updateDeckSummary(p1DeckCombo.getValue(), p1SummaryLabel);
+                    updateDeckSummary(p2DeckCombo.getValue(), p2SummaryLabel);
+                    launchMatchNow(d1, d2);
+                });
+            }, "OfflineLauncher-PreGameAnalyze");
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
+        startButton.setDisable(false);
+        llmAnalyzeBtn.setDisable(false);
         launchMatchNow(d1, d2);
     }
 
@@ -506,8 +554,9 @@ public final class OfflineLauncherApp extends Application {
                     | (allowUnreleasedCheck.isSelected() ? 2 : 0)
                     | (allowRestrictedCheck.isSelected() ? 4 : 0);
 
+            int formatId = "ALL_STAR".equals(format) ? 0 : ("KEY".equals(format) ? 1 : 2);
             activeServer = new OfflineServerMain();
-            activeServer.startSession(d1, d2, starting, portOffset, seed);
+            activeServer.startSession(d1, d2, starting, portOffset, seed, p1Name, p2Name, gameId, formatId);
 
             boolean vsAi = isVsAiMode();
             boolean aiVsAi = isAiVsAiMode();
@@ -626,6 +675,89 @@ public final class OfflineLauncherApp extends Application {
         return (val != null && !val.trim().isEmpty()) ? val.trim() : OfflineConfig.DEFAULT_LLM_MODEL;
     }
 
+    public enum LlmStatus {
+        OK, UNREACHABLE, MODEL_MISSING, MISSING_API_KEY
+    }
+
+    public static final class LlmCheckResult {
+        public final LlmStatus status;
+        public final String message;
+        public final List<String> installedModels;
+
+        public LlmCheckResult(LlmStatus status, String message, List<String> installedModels) {
+            this.status = status;
+            this.message = message;
+            this.installedModels = installedModels;
+        }
+    }
+
+    public static LlmCheckResult checkLlmAvailability(String endpoint, String model, String apiKey, boolean quickCloudCheck) {
+        String ep = (endpoint == null || endpoint.trim().isEmpty()) ? OfflineConfig.DEFAULT_LLM_ENDPOINT : endpoint.trim();
+        String mod = (model == null || model.trim().isEmpty()) ? OfflineConfig.DEFAULT_LLM_MODEL : model.trim();
+        String key = (apiKey == null) ? "" : apiKey.trim();
+
+        try {
+            HttpClient client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(2))
+                    .build();
+            if (LlmDecisionProvider.isOllamaEndpoint(ep)) {
+                String tagsUrl = LlmDecisionProvider.deriveOllamaTagsUrl(ep);
+                HttpRequest req = HttpRequest.newBuilder()
+                        .uri(URI.create(tagsUrl))
+                        .timeout(Duration.ofSeconds(3))
+                        .GET()
+                        .build();
+                HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    List<String> installed = LlmDecisionProvider.parseOllamaTagsModels(resp.body());
+                    if (installed.isEmpty()) {
+                        return new LlmCheckResult(LlmStatus.MODEL_MISSING,
+                                "Ollama is running, but no models are installed. Run: ollama pull " + mod, installed);
+                    }
+                    boolean hasChosen = installed.contains(mod) || installed.contains(mod + ":latest");
+                    if (!hasChosen) {
+                        return new LlmCheckResult(LlmStatus.MODEL_MISSING,
+                                "Ollama is running, but model '" + mod + "' is not installed. Run: ollama pull " + mod, installed);
+                    }
+                    return new LlmCheckResult(LlmStatus.OK,
+                            "Ollama OK — " + installed.size() + " model(s) installed (" + mod + " ready!)", installed);
+                }
+                return new LlmCheckResult(LlmStatus.UNREACHABLE,
+                        "Ollama returned HTTP " + resp.statusCode() + " at " + tagsUrl, List.of());
+            } else {
+                if (key.isEmpty()) {
+                    return new LlmCheckResult(LlmStatus.MISSING_API_KEY,
+                            "Please enter an API Key for " + ep, List.of());
+                }
+                if (quickCloudCheck) {
+                    return new LlmCheckResult(LlmStatus.OK, "Cloud LLM configured (" + mod + ")", List.of());
+                }
+                String body = LlmDecisionProvider.buildChatCompletionRequestJson(
+                        ep, mod, "Reply ONLY JSON: {\"choice\":0}", "OPTIONS:\n0: OK");
+                HttpRequest req = HttpRequest.newBuilder()
+                        .uri(URI.create(ep))
+                        .timeout(Duration.ofSeconds(6))
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer " + key)
+                        .POST(HttpRequest.BodyPublishers.ofString(body))
+                        .build();
+                HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    return new LlmCheckResult(LlmStatus.OK, "Cloud LLM OK (" + mod + ")", List.of());
+                }
+                return new LlmCheckResult(LlmStatus.UNREACHABLE,
+                        "Cloud LLM returned HTTP " + resp.statusCode(), List.of());
+            }
+        } catch (Exception ex) {
+            if (LlmDecisionProvider.isOllamaEndpoint(ep)) {
+                return new LlmCheckResult(LlmStatus.UNREACHABLE,
+                        "Cannot connect to Ollama. Please start Ollama (or run: ollama pull " + mod + ").", List.of());
+            }
+            return new LlmCheckResult(LlmStatus.UNREACHABLE,
+                    "Connection failed: " + ex.getClass().getSimpleName(), List.of());
+        }
+    }
+
     private void testLlmConnection() {
         final String endpoint = llmEndpointField.getText().trim();
         final String model = getSelectedLlmModel();
@@ -635,86 +767,26 @@ public final class OfflineLauncherApp extends Application {
         statusLabel.setText("Testing LLM endpoint...");
 
         Thread t = new Thread(() -> {
-            try {
-                HttpClient client = HttpClient.newBuilder()
-                        .connectTimeout(Duration.ofSeconds(3))
-                        .build();
-                if (LlmDecisionProvider.isOllamaEndpoint(endpoint)) {
-                    String tagsUrl = LlmDecisionProvider.deriveOllamaTagsUrl(endpoint);
-                    HttpRequest req = HttpRequest.newBuilder()
-                            .uri(URI.create(tagsUrl))
-                            .timeout(Duration.ofSeconds(4))
-                            .GET()
-                            .build();
-                    HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
-                    if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                        List<String> installed = LlmDecisionProvider.parseOllamaTagsModels(resp.body());
-                        Platform.runLater(() -> {
-                            llmTestBtn.setDisable(false);
-                            if (installed.isEmpty()) {
-                                statusLabel.setStyle("-fx-text-fill: #d29922; -fx-font-size: 12px;");
-                                statusLabel.setText("Ollama running, but no models pulled yet. Run: ollama pull " + model);
-                            } else {
-                                List<String> merged = new ArrayList<>(installed);
-                                for (String rec : Arrays.asList("qwen3:4b", "qwen2.5:3b", "gemma3:4b", "qwen2.5:7b")) {
-                                    if (!merged.contains(rec)) merged.add(rec);
-                                }
-                                boolean hasChosen = installed.contains(model) || installed.contains(model + ":latest");
-                                llmModelCombo.setItems(FXCollections.observableArrayList(merged));
-                                llmModelCombo.setValue(hasChosen ? model : installed.get(0));
-                                statusLabel.setStyle("-fx-text-fill: #3fb950; -fx-font-size: 12px;");
-                                statusLabel.setText("Ollama OK — " + installed.size() + " model(s) installed"
-                                        + (hasChosen ? (" (" + model + " ready!)") : ("; selected " + installed.get(0))));
-                            }
-                        });
-                    } else {
-                        Platform.runLater(() -> {
-                            llmTestBtn.setDisable(false);
-                            statusLabel.setStyle("-fx-text-fill: #f85149; -fx-font-size: 12px;");
-                            statusLabel.setText("Ollama returned HTTP " + resp.statusCode() + " at " + tagsUrl);
-                        });
-                    }
-                } else {
-                    if (apiKey.isEmpty()) {
-                        Platform.runLater(() -> {
-                            llmTestBtn.setDisable(false);
-                            statusLabel.setStyle("-fx-text-fill: #d29922; -fx-font-size: 12px;");
-                            statusLabel.setText("Please enter an API Key for " + endpoint);
-                        });
-                        return;
-                    }
-                    String body = LlmDecisionProvider.buildChatCompletionRequestJson(
-                            endpoint, model, "Reply ONLY JSON: {\"choice\":0}", "OPTIONS:\n0: OK");
-                    HttpRequest req = HttpRequest.newBuilder()
-                            .uri(URI.create(endpoint))
-                            .timeout(Duration.ofSeconds(6))
-                            .header("Content-Type", "application/json")
-                            .header("Authorization", "Bearer " + apiKey)
-                            .POST(HttpRequest.BodyPublishers.ofString(body))
-                            .build();
-                    HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
-                    Platform.runLater(() -> {
-                        llmTestBtn.setDisable(false);
-                        if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                            statusLabel.setStyle("-fx-text-fill: #3fb950; -fx-font-size: 12px;");
-                            statusLabel.setText("Cloud LLM OK (" + model + ")");
-                        } else {
-                            statusLabel.setStyle("-fx-text-fill: #f85149; -fx-font-size: 12px;");
-                            statusLabel.setText("Cloud LLM returned HTTP " + resp.statusCode());
+            LlmCheckResult res = checkLlmAvailability(endpoint, model, apiKey, false);
+            Platform.runLater(() -> {
+                llmTestBtn.setDisable(false);
+                if (res.status == LlmStatus.OK) {
+                    if (!res.installedModels.isEmpty()) {
+                        List<String> merged = new ArrayList<>(res.installedModels);
+                        for (String rec : Arrays.asList("qwen3:4b", "qwen2.5:3b", "gemma3:4b", "qwen2.5:7b")) {
+                            if (!merged.contains(rec)) merged.add(rec);
                         }
-                    });
-                }
-            } catch (Exception ex) {
-                Platform.runLater(() -> {
-                    llmTestBtn.setDisable(false);
-                    statusLabel.setStyle("-fx-text-fill: #f85149; -fx-font-size: 12px;");
-                    if (LlmDecisionProvider.isOllamaEndpoint(endpoint)) {
-                        statusLabel.setText("Ollama not running. Install from ollama.com and run: ollama pull " + model);
-                    } else {
-                        statusLabel.setText("Connection failed: " + ex.getClass().getSimpleName());
+                        llmModelCombo.setItems(FXCollections.observableArrayList(merged));
+                        llmModelCombo.setValue(model);
                     }
-                });
-            }
+                    statusLabel.setStyle("-fx-text-fill: #3fb950; -fx-font-size: 12px;");
+                } else if (res.status == LlmStatus.MODEL_MISSING || res.status == LlmStatus.MISSING_API_KEY) {
+                    statusLabel.setStyle("-fx-text-fill: #d29922; -fx-font-size: 12px;");
+                } else {
+                    statusLabel.setStyle("-fx-text-fill: #f85149; -fx-font-size: 12px;");
+                }
+                statusLabel.setText(res.message);
+            });
         }, "Ollama-Detect-Thread");
         t.setDaemon(true);
         t.start();
@@ -731,6 +803,27 @@ public final class OfflineLauncherApp extends Application {
         sideBySideCheck.setDisable(usesAi && hideAiWindowCheck.isSelected());
         llmGrid.setVisible(showLlm);
         llmGrid.setManaged(showLlm);
+        if (showLlm && !llmAutoCheckedOnShow) {
+            llmAutoCheckedOnShow = true;
+            final String ep = llmEndpointField.getText().trim();
+            final String mod = getSelectedLlmModel();
+            final String key = llmApiKeyField.getText().trim();
+            Thread autoCheck = new Thread(() -> {
+                LlmCheckResult res = checkLlmAvailability(ep, mod, key, true);
+                Platform.runLater(() -> {
+                    if (isLlmHybridSelected() && cardsReady) {
+                        statusLabel.setStyle(res.status == LlmStatus.OK
+                                ? "-fx-text-fill: #3fb950; -fx-font-size: 12px;"
+                                : "-fx-text-fill: #f85149; -fx-font-size: 12px;");
+                        statusLabel.setText(res.message);
+                    }
+                });
+            }, "Ollama-AutoCheck-Thread");
+            autoCheck.setDaemon(true);
+            autoCheck.start();
+        } else if (!showLlm) {
+            llmAutoCheckedOnShow = false;
+        }
         if (cardsReady) {
             updateDeckSummary(p1DeckCombo.getValue(), p1SummaryLabel);
             updateDeckSummary(p2DeckCombo.getValue(), p2SummaryLabel);

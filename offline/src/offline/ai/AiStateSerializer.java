@@ -1069,8 +1069,17 @@ public final class AiStateSerializer {
     public static boolean looksLikeRiseCard(Card ref) {
         if (ref == null || ref.getDescription() == null) return false;
         String d = ref.getDescription();
-        return d.contains("=R ") || d.startsWith("=R") || d.contains("【ライズ】")
-                || d.toLowerCase().contains("[[rise]]");
+        if (!(d.contains("=R ") || d.startsWith("=R") || d.contains("【ライズ】")
+                || d.toLowerCase().contains("[[rise]]"))) {
+            return false;
+        }
+        // Exclude non-field Rise variants (e.g. WXDi-P06-034 Cu Chulainn: puts cards from trash underneath instead of Rising onto a field SIGNI)
+        String firstLine = d.split("\\R", 2)[0].toLowerCase();
+        boolean fromTrashOrDeck = firstLine.contains("from your trash") || firstLine.contains("from trash")
+                || firstLine.contains("トラッシュから") || firstLine.contains("从你的废弃区") || firstLine.contains("从废弃区");
+        boolean onFieldSigni = firstLine.contains("on top of") || firstLine.contains("put on 1 of your signi")
+                || firstLine.contains("上に置") || firstLine.contains("のうえに");
+        return !(fromTrashOrDeck && !onFieldSigni);
     }
 
     /**

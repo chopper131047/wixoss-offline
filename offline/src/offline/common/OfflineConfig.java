@@ -22,6 +22,7 @@ public final class OfflineConfig {
     public static final String PROP_STARTING_PLAYER = "openbatoru.offline.startingPlayer"; // RANDOM, HOST, GUEST
     public static final String PROP_ROOM_FLAGS = "openbatoru.offline.roomFlags";
     public static final String PROP_LOG_FILE = "openbatoru.offline.logFile";
+    public static final String PROP_AUTO_SAVE_REPLAY = "openbatoru.offline.autoSaveReplay";
     public static final String PROP_WIN_X = "openbatoru.offline.winX";
     public static final String PROP_WIN_Y = "openbatoru.offline.winY";
     public static final String PROP_WIN_W = "openbatoru.offline.winW";
@@ -34,6 +35,7 @@ public final class OfflineConfig {
     public static final String PROP_AI_HIDE_WINDOW = "openbatoru.offline.ai.hideWindow";
     public static final String PROP_AI_DELAY_MS = "openbatoru.offline.ai.delayMs";
     public static final String PROP_AI_DECK_PATH = "openbatoru.offline.ai.deckPath";
+    public static final String PROP_AI_VERBOSE_LOG = "openbatoru.offline.ai.verboseLog";
 
     // Phase 3: Hybrid LLM settings (OpenAI-compatible: Ollama Local / Gemini / OpenAI)
     public static final String PROP_LLM_ENDPOINT = "openbatoru.offline.ai.llm.endpoint";
@@ -105,6 +107,14 @@ public final class OfflineConfig {
         } catch (Exception e) {
             return DEFAULT_LLM_TIMEOUT_MS;
         }
+    }
+
+    public static boolean isAiVerboseLog() {
+        return !"false".equalsIgnoreCase(System.getProperty(PROP_AI_VERBOSE_LOG, "true"));
+    }
+
+    public static boolean isAutoSaveReplay() {
+        return !"false".equalsIgnoreCase(System.getProperty(PROP_AUTO_SAVE_REPLAY, "true"));
     }
 
     private OfflineConfig() {}

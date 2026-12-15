@@ -62,14 +62,17 @@ public final class AiMainPhasePlanner {
 
         int n = pool.size();
         for (int l = -1; l < n; l++) {
+            if (l >= 0 && pool.get(l).isRise && (cur[0] == null || !cur[0].occupied)) continue;
             int lvL = laneLevel(cur[0], l >= 0 ? pool.get(l) : null);
             if (lvL > limit) continue;
             for (int c = -1; c < n; c++) {
                 if (c >= 0 && c == l) continue;
+                if (c >= 0 && pool.get(c).isRise && (cur[1] == null || !cur[1].occupied)) continue;
                 int lvC = laneLevel(cur[1], c >= 0 ? pool.get(c) : null);
                 if (lvL + lvC > limit) continue;
                 for (int r = -1; r < n; r++) {
                     if (r >= 0 && (r == l || r == c)) continue;
+                    if (r >= 0 && pool.get(r).isRise && (cur[2] == null || !cur[2].occupied)) continue;
                     int lvR = laneLevel(cur[2], r >= 0 ? pool.get(r) : null);
                     if (lvL + lvC + lvR > limit) continue;
 

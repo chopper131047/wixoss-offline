@@ -399,6 +399,34 @@ public final class AiOverlayUiHelper {
         return base;
     }
 
+    public static boolean isRiseBasePicker(String title, String desc, List<AiCardOption> validOpts) {
+        if (validOpts == null || validOpts.isEmpty()) return false;
+        for (AiCardOption o : validOpts) {
+            if (!o.isOwnCard || !AiBoardEvaluator.isSigniFieldLocation(o.location)) {
+                return false;
+            }
+        }
+        String s = ((title != null ? title : "") + " " + (desc != null ? desc : "")).toLowerCase();
+        if (s.contains("rise") || s.contains("ライズ")) {
+            return true;
+        }
+        try {
+            Game g = Game.getCurrentGame();
+            if (g != null && g.getActionQueue() != null) {
+                @SuppressWarnings("unchecked")
+                NavigableMap<Integer, Object> waiting = getField(g.getActionQueue(), "waitingActions", NavigableMap.class);
+                if (waiting != null && !waiting.isEmpty()) {
+                    Object activeAction = waiting.firstEntry().getValue();
+                    if (activeAction != null && activeAction.getClass().getSimpleName().contains("PutOnFieldSIGNI")) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     @SuppressWarnings("unchecked")
     static TargetHint getActiveActionTargetHint() {
         try {
@@ -441,6 +469,7 @@ public final class AiOverlayUiHelper {
         if (s.contains("trash") || s.contains("トラッシュ")) return TargetHint.TRASH;
         if (s.contains("hand") || s.contains("手札")) return TargetHint.HAND;
         if (s.contains("field") || (s.contains("put") && s.contains("signi")) || s.contains("場に出す")) return TargetHint.FIELD;
+        if (s.contains("rise") || s.contains("ライズ")) return TargetHint.RISE;
         if (s.contains("power")) return s.contains("-") ? TargetHint.MINUS : TargetHint.PLUS;
         return null;
     }

@@ -228,13 +228,15 @@ public final class AiOverlayResolver {
             Button primary = yes ? btnYes : btnNo;
             Button alternate = yes ? btnNo : btnYes;
             if (isClickableButton(primary)) {
-                log("Choice (" + kind + ") -> " + (yes ? "YES" : "NO"));
+                String titleTag = shortSnippet(title, 36);
+                log("Choice (" + kind + (titleTag.isEmpty() ? "" : ", \"" + titleTag + "\"") + ") -> " + (yes ? "YES" : "NO"));
                 primary.fire();
                 return true;
             }
             // e.g. OverlayWindowChoice.lockOptions() disables Yes and only leaves No enabled
             if (isClickableButton(alternate)) {
-                log("Choice (" + kind + ", locked-fallback) -> " + (yes ? "NO" : "YES"));
+                String titleTag = shortSnippet(title, 36);
+                log("Choice (" + kind + ", locked-fallback" + (titleTag.isEmpty() ? "" : ", \"" + titleTag + "\"") + ") -> " + (yes ? "NO" : "YES"));
                 alternate.fire();
                 return true;
             }
@@ -319,7 +321,8 @@ public final class AiOverlayResolver {
         AiPromptContext ctx = new AiPromptContext(PromptKind.CHOICE_MODE, title, desc, null, minPicks == 0);
         List<Integer> picks = provider.chooseModeIndices(state, ctx, labels, minPicks, maxPicks);
         if (picks == null) return false; // Waiting for async LLM response
-        log("ChoiceMode (enabled=" + enabledRows.size() + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + picks);
+        log("ChoiceMode (enabled=" + enabledRows.size() + ", min=" + minPicks + ", max=" + maxPicks
+                + ") -> picking " + formatPickedModeLabels(labels, picks));
 
         List<HBox> clickedRows = new ArrayList<>();
         for (int idx : picks) {
@@ -683,6 +686,8 @@ public final class AiOverlayResolver {
         if (rawChosen == null) return false; // Waiting for async LLM response
         List<Integer> chosen = adjustForChoiceLogic(
                 rawChosen, validCards.size(), minPicks, maxPicks, choiceLogic);
+        log("CardList (" + kind + (hint != null ? ", hint=" + hint : "") + ", valid=" + validCards.size()
+                + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + formatPickedCardNames(validOpts, chosen));
 
         // Toggle chosen CardEntry nodes inside content HBox (or via picker)
         HBox contentBox = getField(w, "content", HBox.class);
@@ -795,14 +800,19 @@ public final class AiOverlayResolver {
         String enrichedDesc = enrichWithResolvingAbilityDesc(desc);
         PromptKind kind = refinePromptKind(inferPromptKind(title, enrichedDesc, PromptKind.TARGET_CARD), validOpts);
         TargetHint liveHint = getActiveActionTargetHint();
-        TargetHint hint = (liveHint != null) ? liveHint : refineTargetHint(inferTargetHint(title, enrichedDesc), title, enrichedDesc, validOpts);
+        TargetHint hint = isRiseBasePicker(title, enrichedDesc, validOpts)
+                ? TargetHint.RISE
+                : ((liveHint != null) ? liveHint : refineTargetHint(inferTargetHint(title, enrichedDesc), title, enrichedDesc, validOpts));
         AiPromptContext ctx = new AiPromptContext(kind, title, enrichedDesc, hint, minPicks == 0);
         List<Integer> rawChosen = provider.chooseCardIndices(state, ctx, validOpts, minPicks, maxPicks);
         if (rawChosen == null) return false; // Waiting for async LLM response
         List<Integer> chosen = adjustForChoiceLogic(
                 rawChosen, validCards.size(), minPicks, maxPicks, choiceLogic);
+        log("CardList (" + kind + (hint != null ? ", hint=" + hint : "") + ", valid=" + validCards.size()
+                + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + formatPickedCardNames(validOpts, chosen));
 
-        log("CardPicker (" + kind + ", valid=" + validCards.size() + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + chosen.size());
+        log("CardPicker (" + kind + (hint != null ? ", hint=" + hint : "") + ", valid=" + validCards.size()
+                + ", min=" + minPicks + ", max=" + maxPicks + ") -> picking " + formatPickedCardNames(validOpts, chosen));
         for (int idx : chosen) {
             if (w != null && (!w.isVisible() || w.isLocked())) break;
             if (isPickerLocked(picker)) break;
@@ -969,5 +979,45 @@ public final class AiOverlayResolver {
             return fireConfirmIfEnabled(w, "ZonePicker");
         }
         return true;
+    }
+
+    private static String shortSnippet(String s, int maxLen) {
+        if (s == null) return "";
+        String clean = s.replaceAll("\\s+", " ").trim();
+        return (clean.length() > maxLen) ? clean.substring(0, maxLen) + "..." : clean;
+    }
+
+    private static String formatPickedCardNames(List<AiCardOption> validOpts, List<Integer> chosen) {
+        if (chosen == null || chosen.isEmpty()) return "0 []";
+        StringBuilder sb = new StringBuilder();
+        sb.append(chosen.size()).append(" [");
+        for (int i = 0; i < chosen.size(); i++) {
+            if (i > 0) sb.append(", ");
+            int idx = chosen.get(i);
+            if (validOpts != null && idx >= 0 && idx < validOpts.size()) {
+                AiCardOption opt = validOpts.get(idx);
+                String name = (opt.name != null && !opt.name.isEmpty()) ? opt.name : ("#" + idx);
+                sb.append(name);
+                if (opt.location != null) sb.append(" (").append(opt.location.name()).append(")");
+            } else {
+                sb.append("#").append(idx);
+            }
+        }
+        return sb.append("]").toString();
+    }
+
+    private static String formatPickedModeLabels(List<String> labels, List<Integer> picks) {
+        if (picks == null || picks.isEmpty()) return "[]";
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < picks.size(); i++) {
+            if (i > 0) sb.append(", ");
+            int idx = picks.get(i);
+            sb.append(idx);
+            if (labels != null && idx >= 0 && idx < labels.size()) {
+                String lbl = shortSnippet(labels.get(idx), 45);
+                if (!lbl.isEmpty()) sb.append(": \"").append(lbl).append("\"");
+            }
+        }
+        return sb.append("]").toString();
     }
 }

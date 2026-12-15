@@ -234,7 +234,10 @@ public final class OfflineProtocolTest {
         DeckFileLoader.ParsedDeck d2 = DeckFileLoader.loadDeck(resolveDeckPath("WDK02_BlueCatharsis.deck", "WX26_P1_Mel.deck"));
         AuthoritativeGameState st = new AuthoritativeGameState(d1, d2, AuthoritativeGameState.ROLE_HOST, 999L);
 
+        Path tempReplayDir = java.nio.file.Files.createTempDirectory("openbatoru_replay_test_");
         GameSession session = new GameSession(testGamePort, testMetaPort, st);
+        session.configureReplay("TestHost", "TestGuest", 99999, 2, tempReplayDir);
+        session.setAutoSaveReplay(true);
         session.start();
 
         InetAddress localhost = InetAddress.getByName("127.0.0.1");
@@ -753,8 +756,28 @@ public final class OfflineProtocolTest {
             assertEquals("!1", ggxG.getDataArgument(0), "GGX arg[0] MUST be !1 so OverlayGameControls shows Lose screen!");
             assertTrue(ggxG.getDataArgsNum() >= 2, "GGX has >= 2 args");
             assertEquals("GG", ggH.getPacketDataToken(), "Opponent gets GG push");
+
+            // Verify auto-saved .replay file parses cleanly via Open!batoru's real ReplayDataParser
+            Path savedReplay = session.getReplayRecorder().getLastSavedPath();
+            assertTrue(savedReplay != null && java.nio.file.Files.exists(savedReplay),
+                    "Replay file MUST be auto-saved on game end");
+            open.batoru.replays.ReplayDataParser replayParser = new open.batoru.replays.ReplayDataParser(savedReplay);
+            replayParser.parse();
+            assertEquals(open.batoru.replays.ReplayDataParser.ParseResult.SUCCESS, replayParser.getParseResult(),
+                    "ReplayDataParser MUST parse auto-saved offline replay as SUCCESS");
+            assertEquals("TestHost", replayParser.getUsername(), "Replay host username");
+            assertEquals("TestGuest", replayParser.getUsernameOP(), "Replay guest username");
+            assertEquals(Boolean.TRUE, replayParser.isWin(), "Host wins when Guest surrenders");
+            assertEquals(open.batoru.replays.ReplayDataParser.GameEndReason.SURRENDER, replayParser.getGameEndReason(),
+                    "Replay end reason is SURRENDER");
+            assertTrue(replayParser.getData().size() > 10, "Replay contains full packet stream");
         } finally {
             session.stop();
+            try (var stream = java.nio.file.Files.walk(tempReplayDir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
         }
         System.out.println("[PASS] testLiveUdpGameSession");
     }

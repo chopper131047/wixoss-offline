@@ -282,6 +282,9 @@ public final class AiBoardEvaluator {
 
         // Filling an empty lane is a huge priority (protects Life Cloth + enables an attack!)
         if (ownLane == null || !ownLane.occupied) {
+            if (signi.isRise) {
+                return -100.0; // Rise SIGNI must be placed on top of an existing SIGNI, never an empty lane
+            }
             score += 55.0;
         } else {
             // NEVER Rise a Rise SIGNI on top of an already-Risen upright SIGNI!
@@ -363,6 +366,7 @@ public final class AiBoardEvaluator {
                         || hint == TargetHint.EXCLUDE || (hint == TargetHint.ENER && !fromResourceSource)
                         || hint == TargetHint.MINUS || hint == TargetHint.MUTE
                         || hint == TargetHint.DELETE || hint == TargetHint.DISCARD
+                        || hint == TargetHint.RISE || hint == TargetHint.RIDE || hint == TargetHint.RESONA
         );
         boolean beneficialOppBuff = (hint == TargetHint.PLUS || hint == TargetHint.UP || hint == TargetHint.HEAL);
 
@@ -431,7 +435,13 @@ public final class AiBoardEvaluator {
             return scoreTrashUnderCard(state, c, null);
         }
 
-        // 2b. Forced sacrifice / discard / trash / self-bounce on OWN card -> pick WEAKEST / lowest keep value
+        // 2b. Selecting an OWN field SIGNI as Rise base -> pick weakest/downed/non-Ace SIGNI, never an upright Rise/Ace!
+        boolean isRiseTarget = (hint == TargetHint.RISE || descLow.contains("rise") || descLow.contains("ライズ"));
+        if (isRiseTarget && fromField) {
+            return scoreRiseBaseTarget(state, c);
+        }
+
+        // 2c. Forced sacrifice / discard / trash / self-bounce on OWN card -> pick WEAKEST / lowest keep value
         if (offensiveHint) {
             return -evaluateCardKeepValue(state, c);
         }
@@ -512,6 +522,39 @@ public final class AiBoardEvaluator {
     }
 
     /**
+     * Scores an own field SIGNI as the base for playing a Rise SIGNI on top of it.
+     * Higher score = better sacrifice base (prefer weak, low-level, downed, non-Ace SIGNI;
+     * avoid covering upright Lv3 Aces, keyword attackers, or already-Risen upright SIGNI).
+     */
+    private static double scoreRiseBaseTarget(AiBoardSnapshot state, AiCardOption c) {
+        double val = 50.0 - (c.level * 18.0) - (c.power / 400.0);
+        LaneSnapshot ownLane = (state != null) ? findLaneForCard(state, c, true) : null;
+        if (ownLane != null && ownLane.occupied) {
+            if (ownLane.isRise && !ownLane.downed) {
+                val -= 120.0; // Never Rise onto an already-Risen upright SIGNI
+            }
+            if (ownLane.downed) {
+                val += 40.0; // Refreshing a downed lane into an upright Rise attacker is great
+            }
+            if (ownLane.hasAssassin || ownLane.hasLancer || ownLane.hasSLancer
+                    || ownLane.crushDamage >= 2 || ownLane.hasOnAttackRemoval) {
+                val -= 35.0; // Preserve strong keyword attackers
+            }
+        }
+        if (state != null && state.deckPlaybook != null && state.deckPlaybook.keyCardNames != null
+                && c.name != null && !c.name.isEmpty()) {
+            String lowName = c.name.toLowerCase();
+            for (String keyName : state.deckPlaybook.keyCardNames) {
+                if (keyName != null && !keyName.isEmpty() && lowName.contains(keyName.toLowerCase())) {
+                    val -= 30.0;
+                    break;
+                }
+            }
+        }
+        return val;
+    }
+
+    /**
      * Evaluates a catalog option (e.g. Mel-Angel's Kiss Craft Acce selection:
      * Mayonnaise +3000 vs Steak Sauce Battle-Banish Ener Charge vs Choco Spray On-Attack Banish).
      */
@@ -527,7 +570,7 @@ public final class AiBoardEvaluator {
         return AiCombatAndAcceEvaluator.looksLikeAcceCard(name, desc);
     }
 
-    private static boolean isSigniFieldLocation(CardLocation loc) {
+    static boolean isSigniFieldLocation(CardLocation loc) {
         return loc == CardLocation.SIGNI_LEFT || loc == CardLocation.SIGNI_CENTER || loc == CardLocation.SIGNI_RIGHT;
     }
 

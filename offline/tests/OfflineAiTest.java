@@ -93,6 +93,7 @@ public final class OfflineAiTest {
         testEmblemArtsFirstPlayAndDefenseArtsAttackGuard();
         testCompactJsonSerialization();
         testJsonUtil();
+        testRiseBaseSelectionAndLanePlanning();
 
         System.out.println("============================================");
         System.out.println("ALL AI UNIT TESTS PASSED (" + assertions + " assertions)!");
@@ -1536,5 +1537,93 @@ public final class OfflineAiTest {
         assertEquals("a\\\"b\\\\c\\nd\\re\\tf", JsonUtil.escape("a\"b\\c\nd\re\tf\u0001"),
                 "JsonUtil.escape handles quotes, backslashes, whitespace, and control chars");
         System.out.println("[PASS] testJsonUtil");
+    }
+
+    private static void testRiseBaseSelectionAndLanePlanning() {
+        // Reproduce Dona SUNNY Turn 5: CENTER = Kokkuri-san (Lv2 5000), RIGHT = Snow Queen (Lv3 12000 Ace), LEFT = empty
+        AiBoardSnapshot board = new AiBoardSnapshot(
+                5, GamePhase.MAIN, true, false, 3, 6.0, 2, "WHITE", false,
+                5, 5, 4, 4, 24, 24, 2, 1, new EnumMap<>(CardColor.class),
+                Arrays.asList(
+                        new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Kokkuri-san, Phantom Spirit", 2, 5000, false),
+                        new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "Snow Queen, Phantom War Apparition Princess", 3, 12000, false)),
+                Collections.emptyList());
+
+        AiCardOption kokkuriOpt = new AiCardOption(
+                0, null, null, "Kokkuri-san, Phantom Spirit", "WX-KOK", "SIGNI", 2, 5000, "WHITE",
+                true, CardLocation.SIGNI_CENTER, false, false, false, true, false, false, false, false, false, false, "");
+        AiCardOption snowQueenOpt = new AiCardOption(
+                1, null, null, "Snow Queen, Phantom War Apparition Princess", "WX-SNQ", "SIGNI", 3, 12000, "WHITE",
+                true, CardLocation.SIGNI_RIGHT, false, false, false, true, true, false, false, false, false, false, "");
+
+        AiPromptContext riseHintCtx = new AiPromptContext(
+                AiDecisionProvider.PromptKind.TARGET_CARD, "Rise", "Choose a SIGNI on your field", TargetHint.RISE, true);
+        double kokkuriRiseScore = AiBoardEvaluator.scoreTargetCard(board, riseHintCtx, kokkuriOpt, TargetHint.RISE);
+        double snowQueenRiseScore = AiBoardEvaluator.scoreTargetCard(board, riseHintCtx, snowQueenOpt, TargetHint.RISE);
+        assertTrue(kokkuriRiseScore > snowQueenRiseScore,
+                "Rise target MUST prefer Lv2 Kokkuri-san (" + kokkuriRiseScore + ") over Lv3 Ace Snow Queen (" + snowQueenRiseScore + ")");
+
+        // Even when TargetHint is null and only title/desc mentions Rise:
+        AiPromptContext riseDescCtx = new AiPromptContext(
+                AiDecisionProvider.PromptKind.TARGET_CARD, "Rise", "Select a SIGNI to Rise on", null, true);
+        assertTrue(AiBoardEvaluator.scoreTargetCard(board, riseDescCtx, kokkuriOpt, null)
+                        > AiBoardEvaluator.scoreTargetCard(board, riseDescCtx, snowQueenOpt, null),
+                "Rise target via description fallback MUST prefer Lv2 Kokkuri-san over Lv3 Ace Snow Queen");
+
+        // Rise SIGNI must NEVER be scored positively on an empty lane
+        AiCardOption tamamozenRise = new AiCardOption(
+                0, null, null, "Tamamozen, Phantom Spirit Queen", "WX-TAM", "SIGNI", 3, 12000, "WHITE",
+                true, CardLocation.HAND, false, false, false, false, true, false, false, false, false, true, "[Rise]");
+        assertTrue(AiBoardEvaluator.scoreSigniPlay(board, tamamozenRise, SIGNIZonePosition.LEFT, AiDifficulty.HARD) < 0.0,
+                "Rise SIGNI cannot be played onto empty LEFT lane");
+
+        // 3-lane planner must NEVER plan a Rise SIGNI onto an empty lane
+        AiBoardSnapshot centerOnly = new AiBoardSnapshot(
+                5, GamePhase.MAIN, true, false, 3, 6.0, 2, "WHITE", false,
+                5, 5, 4, 4, 24, 24, 2, 1, new EnumMap<>(CardColor.class),
+                Collections.singletonList(
+                        new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Kokkuri-san, Phantom Spirit", 2, 5000, false)),
+                Collections.emptyList());
+        AiCardOption snowQueenHand = new AiCardOption(
+                0, null, null, "Snow Queen, Phantom War Apparition Princess", "WX-SNQ", "SIGNI", 3, 12000, "WHITE",
+                true, CardLocation.HAND, false, false, false, true, false, false, false, false, false, false, "");
+        AiCardOption tamamoHand = new AiCardOption(
+                1, null, null, "Tamamozen, Phantom Spirit Queen", "WX-TAM", "SIGNI", 3, 12000, "WHITE",
+                true, CardLocation.HAND, false, false, false, false, true, false, false, false, false, true, "[Rise]");
+        AiCardOption foxHand = new AiCardOption(
+                2, null, null, "Nine-Tailed Fox, Phantom Apparition Princess", "WX-FOX", "SIGNI", 3, 12000, "WHITE",
+                true, CardLocation.HAND, false, false, false, true, false, false, false, false, false, false, "");
+        AiMainPhasePlanner.LanePlan plan = AiMainPhasePlanner.computeOptimalLanePlan(
+                centerOnly, Arrays.asList(snowQueenHand, tamamoHand, foxHand), AiDifficulty.HARD);
+        SIGNIZonePosition tamamoPlanned = plan.plannedPlays.get(tamamoHand.index);
+        assertTrue(tamamoPlanned == null || tamamoPlanned == SIGNIZonePosition.CENTER,
+                "3-lane planner must only place Rise Tamamozen on occupied CENTER (or hold), got: " + tamamoPlanned);
+
+        // Trash-Rise (e.g. WXDi-P06-034 Cu Chulainn) puts cards from trash underneath rather than Rising onto a field SIGNI,
+        // so looksLikeRiseCard must return false (allowing empty-lane placement!) while Tamamozen returns true.
+        open.batoru.data.Card cuChulainnCard = open.batoru.data.CardLoader.getCardByImageSet("WXDi-P06-034");
+        open.batoru.data.Card tamamozenCard = open.batoru.data.CardLoader.getCardByImageSet("WXDi-P05-033");
+        assertTrue(cuChulainnCard != null && !AiStateSerializer.looksLikeRiseCard(cuChulainnCard),
+                "WXDi-P06-034 Cu Chulainn (Trash-Rise) must NOT be treated as field-base Rise");
+        assertTrue(tamamozenCard != null && AiStateSerializer.looksLikeRiseCard(tamamozenCard),
+                "WXDi-P05-033 Tamamozen MUST be treated as field-base Rise");
+
+        // isRiseBasePicker must detect Rise over own field SIGNI even when liveHint was TRASH/FIELD
+        assertTrue(offline.ai.AiOverlayUiHelper.isRiseBasePicker("Rise", "Select target", Arrays.asList(kokkuriOpt, snowQueenOpt)),
+                "isRiseBasePicker MUST detect Rise over own field SIGNI");
+        assertTrue(!offline.ai.AiOverlayUiHelper.isRiseBasePicker("Rise", "Select target", Collections.singletonList(tamamoHand)),
+                "isRiseBasePicker MUST NOT trigger for HAND candidates");
+
+        // Launcher LLM availability preflight checks
+        offline.launcher.OfflineLauncherApp.LlmCheckResult closedEndpoint =
+                offline.launcher.OfflineLauncherApp.checkLlmAvailability("http://127.0.0.1:1/v1/chat/completions", "qwen3:4b", "dummy-key", false);
+        assertEquals(offline.launcher.OfflineLauncherApp.LlmStatus.UNREACHABLE, closedEndpoint.status,
+                "Closed LLM port MUST report UNREACHABLE");
+        offline.launcher.OfflineLauncherApp.LlmCheckResult missingKey =
+                offline.launcher.OfflineLauncherApp.checkLlmAvailability("https://api.openai.com/v1/chat/completions", "gpt-4o-mini", "", true);
+        assertEquals(offline.launcher.OfflineLauncherApp.LlmStatus.MISSING_API_KEY, missingKey.status,
+                "Cloud LLM without API key MUST report MISSING_API_KEY");
+
+        System.out.println("[PASS] testRiseBaseSelectionAndLanePlanning");
     }
 }

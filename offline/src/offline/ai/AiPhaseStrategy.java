@@ -171,7 +171,8 @@ public final class AiPhaseStrategy {
                             double score = difficulty.useThreeLanePlanner
                                     ? AiMainPhasePlanner.scoreMainPhaseAbility(state, prof, false, difficulty)
                                     : (state.ownEnerTotal > AiBoardEvaluator.calculateEnerReserve(state, difficulty) ? 28.0 : -10.0);
-                            boolean allowOption = score > 0.0 || (provider.isLlmHybridMode() && score > -45.0);
+                            // Never pass deliberately negative-scored Spells (e.g. violating Ener reserve) to LLM
+                            boolean allowOption = score > 0.0 || (provider.isLlmHybridMode() && score > -2.0);
                             if (allowOption) {
                                 String snippet = AiAbilityClassifier.cleanCardTextForPrompt(
                                         spellAb != null ? AiAbilityClassifier.extractRawDescription(spellAb) : ref.getDescription(), 110);
@@ -277,7 +278,8 @@ public final class AiPhaseStrategy {
             } else {
                 score = (state.ownEnerTotal > reserve) ? 24.0 : 12.0;
             }
-            if (score <= 0.0 && !(provider.isLlmHybridMode() && score > -45.0)) continue;
+            // Never pass deliberately negative-scored field abilities (e.g. -5.0 Coin waste) to LLM
+            if (score <= 0.0 && !(provider.isLlmHybridMode() && score > -2.0)) continue;
             String name = ci.getCardReference() != null ? ci.getCardReference().getName() : ("Card#" + ci.getId());
             String compact = AiAbilityClassifier.describeCompact(name, prof);
             String snippet = AiAbilityClassifier.cleanCardTextForPrompt(prof.activeDescription, 110);

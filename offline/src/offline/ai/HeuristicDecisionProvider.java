@@ -1,6 +1,7 @@
 package offline.ai;
 
 import offline.ai.AiStateSerializer.AiBoardSnapshot;
+import offline.common.OfflineConfig;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -38,12 +39,18 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
         }
         AiFreeAction best = null;
         double bestScore = Double.NEGATIVE_INFINITY;
-        for (AiFreeAction act : legalActions) {
+        List<ScoredIndex> scoredActions = new ArrayList<>(legalActions.size());
+        for (int i = 0; i < legalActions.size(); i++) {
+            AiFreeAction act = legalActions.get(i);
             double s = act.heuristicScore + noise(25.0);
+            scoredActions.add(new ScoredIndex(i, s));
             if (s > bestScore) {
                 bestScore = s;
                 best = act;
             }
+        }
+        if (best != null && legalActions.size() > 1) {
+            logWhyFreeActions(state, legalActions, scoredActions, best);
         }
         return best != null ? best : AiFreeAction.pass("fallback");
     }
@@ -73,6 +80,7 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
             if (AiBoardEvaluator.shouldGuard(state, difficulty)) {
                 effMin = Math.max(effMin, Math.min(1, effMax));
             } else if (effMin == 0) {
+                logWhy("CardPicker (" + ctx.kind + "): skipped Guard (protected or non-lethal)");
                 return result; // Protected (Paul Bunyan LB / LRIG Barrier / Damage Block) -> keep Servant #!
             }
         }
@@ -108,6 +116,7 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                     break;
                 }
             }
+            logWhy("TrashUnder (" + ctx.kind + "): picked " + formatCardSelections(candidates, result));
             return result;
         }
 
@@ -155,6 +164,7 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                 }
             }
         }
+        logWhyCardPicks(ctx, candidates, scored, result);
         return result;
     }
 
@@ -181,22 +191,29 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                 result.add(scored.get(i).index);
             }
         }
+        if (candidates.size() > 1) {
+            logWhyZonePicks(ctx, candidates, scored, result);
+        }
         return result;
     }
 
     @Override
     public boolean chooseYesNo(AiBoardSnapshot state, AiPromptContext ctx) {
         if (ctx.kind == PromptKind.GUARD_YES_NO || (state != null && state.guardStep)) {
-            return AiBoardEvaluator.shouldGuard(state, difficulty);
+            boolean guard = AiBoardEvaluator.shouldGuard(state, difficulty);
+            logWhyYesNo(ctx, guard, guard ? "guard-needed" : "guard-skipped");
+            return guard;
         }
         String titleLow = ctx.title != null ? ctx.title.toLowerCase() : "";
         String descLow = ctx.description != null ? ctx.description.toLowerCase() : "";
         // Warn confirmation about skipping Grow or wasted effect -> say NO
         if (titleLow.contains("warn") || descLow.contains("skip") || descLow.contains("will be wasted")) {
+            logWhyYesNo(ctx, false, "warn-skip");
             return false;
         }
         // Bug 2.2 fix: decline optional Bet / cost-reduction Yes/No when unreduced Ener is already payable
         if (AiBoardEvaluator.shouldSkipOptionalCostReduction(state, ctx, difficulty)) {
+            logWhyYesNo(ctx, false, "skip-cost-reduction");
             return false;
         }
         // Skip optional removal-only Enter/Auto costs (e.g. WX26-P1-075 Billy the Kid @E [Discard 1 Valor]: Banish <=5000)
@@ -209,6 +226,7 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                     || descLow.contains("life cloth") || descLow.contains("引く") || descLow.contains("エナチャージ");
             if (mentionsBanishOpp && !hasNonRemovalUpside) {
                 if (state.countOppSigni() == 0) {
+                    logWhyYesNo(ctx, false, "no-opp-removal-target");
                     return false;
                 }
                 double cap = AiBoardEvaluator.parsePowerOrLess(descLow);
@@ -220,7 +238,10 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                             break;
                         }
                     }
-                    if (!anyMatch) return false;
+                    if (!anyMatch) {
+                        logWhyYesNo(ctx, false, "no-opp-target<=cap(" + (int) cap + ")");
+                        return false;
+                    }
                 }
             }
         }
@@ -232,10 +253,12 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                     && !descLow.contains("to your hand") && !descLow.contains("banish");
             if (combatOnlyBuff) {
                 if (state.turnCount <= 1 && state.ownTurn) {
+                    logWhyYesNo(ctx, false, "t1-no-attack-phase");
                     return false;
                 }
                 if (descLow.contains("lancer") || descLow.contains("ランサー")) {
                     if (state.countOppSigni() == 0) {
+                        logWhyYesNo(ctx, false, "lancer-no-opp-signi");
                         return false;
                     }
                     double cap = AiAbilityClassifier.parseLancerPowerCap(descLow);
@@ -247,12 +270,16 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                                 break;
                             }
                         }
-                        if (!anyMatch) return false;
+                        if (!anyMatch) {
+                            logWhyYesNo(ctx, false, "lancer-no-target<=cap(" + (int) cap + ")");
+                            return false;
+                        }
                     }
                 }
             }
         }
         // Default: activate beneficial optional effects
+        logWhyYesNo(ctx, true, "beneficial-optional");
         return true;
     }
 
@@ -335,6 +362,100 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
     private double noise(double scale) {
         if (difficulty.noiseAmplitude <= 0.0) return 0.0;
         return (rng.nextDouble() * 2.0 - 1.0) * scale * difficulty.noiseAmplitude;
+    }
+
+    private static void logWhy(String msg) {
+        if (OfflineConfig.isAiVerboseLog()) {
+            System.out.println("[AI-WHY] " + msg);
+        }
+    }
+
+    private static void logWhyFreeActions(AiBoardSnapshot state, List<AiFreeAction> legal,
+                                          List<ScoredIndex> scored, AiFreeAction chosen) {
+        if (!OfflineConfig.isAiVerboseLog() || legal.size() <= 1) return;
+        List<ScoredIndex> sorted = new ArrayList<>(scored);
+        sorted.sort(Comparator.comparingDouble((ScoredIndex si) -> si.score).reversed());
+        StringBuilder sb = new StringBuilder();
+        sb.append("FreeAction (").append(state != null ? state.phase : "?").append("): ");
+        int limit = Math.min(3, sorted.size());
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) sb.append(" | ");
+            ScoredIndex si = sorted.get(i);
+            AiFreeAction act = legal.get(si.index);
+            String label = act.label != null && !act.label.isEmpty() ? act.label : act.kind.name();
+            sb.append("[").append(i + 1).append("] ").append(label)
+                    .append(" (").append(String.format(java.util.Locale.ROOT, "%.1f", si.score)).append(")");
+            if (act == chosen) sb.append("*");
+        }
+        System.out.println("[AI-WHY] " + sb);
+    }
+
+    private static void logWhyCardPicks(AiPromptContext ctx, List<AiCardOption> candidates,
+                                        List<ScoredIndex> sorted, List<Integer> chosen) {
+        if (!OfflineConfig.isAiVerboseLog() || candidates.isEmpty()) return;
+        Set<Integer> pickedSet = new HashSet<>(chosen);
+        StringBuilder sb = new StringBuilder();
+        sb.append("CardPicker (").append(ctx != null ? ctx.kind : "CARD");
+        if (ctx != null && ctx.targetHint != null) sb.append(", hint=").append(ctx.targetHint);
+        sb.append("): ");
+        int limit = Math.min(4, sorted.size());
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) sb.append(" | ");
+            ScoredIndex si = sorted.get(i);
+            AiCardOption c = findOptionByIndex(candidates, si.index);
+            String name = (c != null && c.name != null && !c.name.isEmpty()) ? c.name : ("#" + si.index);
+            String loc = (c != null && c.location != null) ? (" " + c.location.name()) : "";
+            sb.append("[").append(name).append(loc).append("=")
+                    .append(String.format(java.util.Locale.ROOT, "%.1f", si.score))
+                    .append(pickedSet.contains(si.index) ? "*" : "").append("]");
+        }
+        System.out.println("[AI-WHY] " + sb);
+    }
+
+    private static void logWhyZonePicks(AiPromptContext ctx, List<AiZoneOption> candidates,
+                                        List<ScoredIndex> sorted, List<Integer> chosen) {
+        if (!OfflineConfig.isAiVerboseLog() || candidates.isEmpty()) return;
+        Set<Integer> pickedSet = new HashSet<>(chosen);
+        StringBuilder sb = new StringBuilder();
+        sb.append("ZonePicker (").append(ctx != null ? ctx.kind : "ZONE").append("): ");
+        int limit = Math.min(3, sorted.size());
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) sb.append(" | ");
+            ScoredIndex si = sorted.get(i);
+            AiZoneOption z = (si.index >= 0 && si.index < candidates.size()) ? candidates.get(si.index) : null;
+            String label = (z != null && z.position != null) ? z.position.name() : ("#" + si.index);
+            sb.append("[").append(label).append("=")
+                    .append(String.format(java.util.Locale.ROOT, "%.1f", si.score))
+                    .append(pickedSet.contains(si.index) ? "*" : "").append("]");
+        }
+        System.out.println("[AI-WHY] " + sb);
+    }
+
+    private static void logWhyYesNo(AiPromptContext ctx, boolean yes, String reason) {
+        if (!OfflineConfig.isAiVerboseLog()) return;
+        String title = (ctx != null && ctx.title != null) ? ctx.title.replaceAll("\\s+", " ").trim() : "";
+        if (title.length() > 40) title = title.substring(0, 40) + "...";
+        System.out.println("[AI-WHY] YesNo (" + (ctx != null ? ctx.kind : "CHOICE")
+                + (title.isEmpty() ? "" : ", \"" + title + "\"") + ") -> " + (yes ? "YES" : "NO")
+                + " [" + reason + "]");
+    }
+
+    private static AiCardOption findOptionByIndex(List<AiCardOption> candidates, int idx) {
+        for (AiCardOption c : candidates) {
+            if (c.index == idx) return c;
+        }
+        return null;
+    }
+
+    private static String formatCardSelections(List<AiCardOption> candidates, List<Integer> chosen) {
+        if (chosen == null || chosen.isEmpty()) return "[]";
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < chosen.size(); i++) {
+            if (i > 0) sb.append(", ");
+            AiCardOption c = findOptionByIndex(candidates, chosen.get(i));
+            sb.append(c != null && c.name != null && !c.name.isEmpty() ? c.name : ("#" + chosen.get(i)));
+        }
+        return sb.append("]").toString();
     }
 
     private static final class ScoredIndex {
