@@ -42,11 +42,13 @@ public final class OfflineConfig {
     public static final String PROP_LLM_MODEL = "openbatoru.offline.ai.llm.model";
     public static final String PROP_LLM_API_KEY = "openbatoru.offline.ai.llm.apiKey";
     public static final String PROP_LLM_TIMEOUT_MS = "openbatoru.offline.ai.llm.timeoutMs";
+    public static final String PROP_LLM_THINK_MODE = "openbatoru.offline.ai.llm.think"; // off | analysis | always
 
     public static final String DEFAULT_LLM_ENDPOINT = "http://localhost:11434/v1/chat/completions";
     public static final String DEFAULT_LLM_MODEL = "qwen3:4b";
-    public static final int DEFAULT_LLM_TIMEOUT_MS = 8000;
+    public static final int DEFAULT_LLM_TIMEOUT_MS = 20000;
     public static final int DEFAULT_LLM_ANALYSIS_TIMEOUT_MS = 45000;
+    public static final String DEFAULT_LLM_THINK_MODE = "analysis";
 
     public static boolean isOfflineEnabled() {
         return "true".equalsIgnoreCase(System.getProperty(PROP_ENABLED, "false"));
@@ -102,11 +104,30 @@ public final class OfflineConfig {
 
     public static int getLlmTimeoutMs() {
         try {
-            return Math.max(1000, Math.min(20000,
+            return Math.max(1000, Math.min(60000,
                     Integer.parseInt(System.getProperty(PROP_LLM_TIMEOUT_MS, String.valueOf(DEFAULT_LLM_TIMEOUT_MS)))));
         } catch (Exception e) {
             return DEFAULT_LLM_TIMEOUT_MS;
         }
+    }
+
+    public static String getLlmThinkMode() {
+        String v = System.getProperty(PROP_LLM_THINK_MODE, DEFAULT_LLM_THINK_MODE);
+        if (v == null || v.trim().isEmpty()) return DEFAULT_LLM_THINK_MODE;
+        String low = v.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("off".equals(low) || "false".equals(low)) return "off";
+        if ("always".equals(low) || "true".equals(low)) return "always";
+        if ("analysis".equals(low)) return "analysis";
+        return DEFAULT_LLM_THINK_MODE;
+    }
+
+    public static boolean shouldThinkInAnalysis() {
+        String mode = getLlmThinkMode();
+        return "analysis".equals(mode) || "always".equals(mode);
+    }
+
+    public static boolean shouldThinkInGame() {
+        return "always".equals(getLlmThinkMode());
     }
 
     public static boolean isAiVerboseLog() {

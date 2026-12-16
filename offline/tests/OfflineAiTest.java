@@ -27,6 +27,7 @@ import offline.ai.AiTurnLookahead.TurnPlan;
 import offline.ai.HeuristicDecisionProvider;
 import offline.ai.LlmDecisionProvider;
 import offline.ai.LlmDecisionProvider.LlmChoiceResult;
+import offline.ai.LlmPromptAndProtocol;
 import offline.common.JsonUtil;
 import offline.server.DeckFileLoader;
 import open.batoru.core.gameplay.GameConst.CardLocation;
@@ -94,6 +95,7 @@ public final class OfflineAiTest {
         testCompactJsonSerialization();
         testJsonUtil();
         testRiseBaseSelectionAndLanePlanning();
+        testOptionalMoveLoopGuard();
 
         System.out.println("============================================");
         System.out.println("ALL AI UNIT TESTS PASSED (" + assertions + " assertions)!");
@@ -864,12 +866,33 @@ public final class OfflineAiTest {
         double sRem = AiMainPhasePlanner.scoreSigniAttackOrder(st, ownLanes.get(0), AiDifficulty.HARD);
         double sNorm = AiMainPhasePlanner.scoreSigniAttackOrder(st, ownLanes.get(1), AiDifficulty.HARD);
         double sDC = AiMainPhasePlanner.scoreSigniAttackOrder(st, ownLanes.get(2), AiDifficulty.HARD);
-        assertTrue(sRem > sDC && sDC > sNorm, "Attack order: On-Attack Removal > Double Crush Open > Normal Open");
+        assertTrue(sDC > sRem && sRem > sNorm, "Attack order: Double Crush > On-Attack Removal > Normal Open");
+
+        LaneSnapshot lancerLane = new LaneSnapshot(SIGNIZonePosition.LEFT, true, "Lancer", 2, 8000, false, false, true, false, false, false, 1);
+        LaneSnapshot assassinLane = new LaneSnapshot(SIGNIZonePosition.CENTER, true, "Assassin", 2, 3000, false, false, false, false, true, false, 1);
+        LaneSnapshot winLane = new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "WinLane", 2, 8000, false);
+        LaneSnapshot loseLane = new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "LoseLane", 1, 3000, false);
+        List<LaneSnapshot> oppLanes = Arrays.asList(
+                new LaneSnapshot(SIGNIZonePosition.LEFT, true, "OppL", 2, 5000, false),
+                new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OppC", 2, 8000, false),
+                new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "OppR", 2, 5000, false)
+        );
+        AiBoardSnapshot st2 = makeBoard(3, 5, 4, 4, Arrays.asList(lancerLane, assassinLane, winLane), oppLanes);
+        double sLan = AiMainPhasePlanner.scoreSigniAttackOrder(st2, lancerLane, AiDifficulty.HARD);
+        double sAsn = AiMainPhasePlanner.scoreSigniAttackOrder(st2, assassinLane, AiDifficulty.HARD);
+        double sWin = AiMainPhasePlanner.scoreSigniAttackOrder(st2, winLane, AiDifficulty.HARD);
+        double sLose = AiMainPhasePlanner.scoreSigniAttackOrder(st2, loseLane, AiDifficulty.HARD);
+        assertTrue(Math.abs(sLan - sAsn) < 1.0 && Math.abs(sRem - sAsn) < 1.0,
+                "Lancer, Assassin, and On-Attack Removal share the same tactical tier");
+        assertTrue(sLan > sWin && sAsn > sWin && sWin > sLose,
+                "Attack order: (Lancer=Assassin=OnAtkRem) > Winning Lane > Losing Lane (last)");
         System.out.println("[PASS] testSmartAttackOrdering");
     }
 
     private static void testLlmResponseParserAndFallback() {
         assertEquals(2, LlmDecisionProvider.parseSingleChoiceIndex("{\"choice\": 2}", 5), "Parses clean JSON choice");
+        assertEquals(3, LlmDecisionProvider.parseSingleChoiceIndex("{\"choice\": \"3\", \"stance\": \"CONSERVE_DEFENSE\"}", 5),
+                "Parses stringified JSON choice index from Cloud APIs");
         assertEquals(1, LlmDecisionProvider.parseSingleChoiceIndex("<think>Let's analyze lanes...</think>\n```json\n{\"choice\": 1}\n```", 4),
                 "Strips <think> reasoning block and markdown fences cleanly");
         assertEquals(-1, LlmDecisionProvider.parseSingleChoiceIndex("{\"choice\": 99}", 3), "Rejects out-of-range index to trigger Heuristic fallback");
@@ -885,10 +908,25 @@ public final class OfflineAiTest {
         // Verify Ollama payload disables thinking (for qwen3:4b), sets keep_alive=15m, and enforces strict json_schema
         String ollamaBody = LlmDecisionProvider.buildChatCompletionRequestJson(
                 "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", "usr");
-        assertTrue(ollamaBody.contains("\"think\":false"), "Ollama request disables thinking mode (legacy flag)");
+        assertTrue(ollamaBody.contains("\"think\":false"), "Ollama request disables thinking mode in-game by default");
         assertTrue(ollamaBody.contains("\"reasoning_effort\":\"none\""), "Ollama 0.40+ request sets reasoning_effort=none for qwen3:4b");
         assertTrue(ollamaBody.contains("\"keep_alive\":\"15m\""), "Ollama request keeps model hot in VRAM for 15m");
         assertTrue(ollamaBody.contains("\"type\":\"json_schema\""), "Ollama request enforces strict json_schema response_format");
+        assertTrue(ollamaBody.contains("\"reason\":{\"type\":\"string\"}"), "Ollama move schema includes required reason field");
+
+        String thinkMoveBody = LlmPromptAndProtocol.buildChatCompletionRequestJson(
+                "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", "usr", true);
+        assertTrue(thinkMoveBody.contains("\"think\":true") && thinkMoveBody.contains("\"max_tokens\":512"),
+                "Think-enabled request sets think=true and scales max_tokens >= 512");
+
+        String analysisBody = AiDeckAnalyzer.buildAnalysisRequestJson(
+                "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", "usr");
+        assertTrue(analysisBody.contains("\"think\":true") && analysisBody.contains("\"max_tokens\":768"),
+                "Pre-game Deck Analysis enables think=true with 768 max_tokens by default (analysis mode)");
+
+        assertEquals("Save Guard for lethal turn",
+                LlmPromptAndProtocol.parseReason("<think>hmm</think>{\"choices\":[1],\"reason\":\"Save Guard for lethal turn\"}"),
+                "parseReason extracts reason cleanly after stripping <think> block");
 
         // Verify Cloud OpenAI/Gemini payload omits Ollama-only keys and uses json_object
         String cloudBody = LlmDecisionProvider.buildChatCompletionRequestJson(
@@ -973,11 +1011,12 @@ public final class OfflineAiTest {
 
         // 5. LLM structured JSON parsing + Turn Plan Memory + Cross-Click Prompt continuity + Deck Blueprint
         LlmChoiceResult parsed = LlmDecisionProvider.parseChoiceWithPlan(
-                "{\"choice\": 1, \"stance\": \"CONSERVE_DEFENSE\", \"plan\": \"save 2E for Veggie Barrier\"}", 3);
+                "{\"choice\": 1, \"stance\": \"CONSERVE_DEFENSE\", \"plan\": \"save 2E for Veggie Barrier\", \"reason\": \"Opponent has 2 attackers\"}", 3);
         assertTrue(parsed != null && parsed.choiceIndex == 1
                 && parsed.stance == StrategicStance.CONSERVE_DEFENSE
-                && parsed.plan.contains("Veggie Barrier"),
-                "Parses structured {choice, stance, plan} JSON cleanly");
+                && parsed.plan.contains("Veggie Barrier")
+                && parsed.reason.contains("2 attackers"),
+                "Parses structured {choice, stance, plan, reason} JSON cleanly");
 
         AiTurnLookahead.overrideActiveStance(dangerBoard, parsed.stance, parsed.plan, AiDifficulty.HARD, true);
         AiTurnLookahead.recordActionTaken(dangerBoard.turnCount, dangerBoard.ownTurn, "Mel-Angel's Kiss [Act, 0E: Acce]");
@@ -1401,11 +1440,23 @@ public final class OfflineAiTest {
                 0, 2, true);
         assertTrue(cardPrompt.contains("PROMPT: MULLIGAN") && cardPrompt.contains("RETURN/REDRAW"),
                 "Mulligan prompt explains return semantics");
+        assertTrue(cardPrompt.contains("(heuristic="),
+                "Overlay card prompt attaches heuristic score guidance");
+
+        String enerPrompt = LlmDecisionProvider.buildCardChoicePrompt(st,
+                new AiPromptContext(PromptKind.ENER_CHARGE, "Ener Charge", "Select 0 or 1", null, true),
+                Arrays.asList(card(0, "Servant #", "SIGNI", 1, 1000, "COLORLESS", true, true, false),
+                        card(1, "Lv3 Ace", "SIGNI", 3, 12000, "BLUE", true, false, false)),
+                0, 1, true);
+        assertTrue(enerPrompt.contains("(heuristic="),
+                "ENER_CHARGE prompt attaches heuristic score guidance");
 
         String multiReq = LlmDecisionProvider.buildMultiChoiceRequestJson(
                 "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", cardPrompt);
-        assertTrue(multiReq.contains("\"json_schema\"") && multiReq.contains("\"choices\"") && multiReq.contains("\"reasoning_effort\":\"none\""),
-                "Multi-choice Ollama request uses strict json_schema + reasoning_effort=none");
+        assertTrue(multiReq.contains("\"json_schema\"") && multiReq.contains("\"choices\"")
+                        && multiReq.contains("\"reasoning_effort\":\"none\"")
+                        && multiReq.contains("\"max_tokens\":320"),
+                "Multi-choice Ollama request uses strict json_schema + reasoning_effort=none + max_tokens=320");
 
         List<Integer> emptyMulligan = LlmDecisionProvider.parseMultiChoiceIndicesAllowEmpty("{\"choices\": []}", 5, 0, 5);
         assertTrue(emptyMulligan != null && emptyMulligan.isEmpty(), "Empty [] is valid when minPicks==0 (keep all)");
@@ -1415,7 +1466,28 @@ public final class OfflineAiTest {
         // Yes/No schema & parser
         String ynReq = LlmDecisionProvider.buildYesNoRequestJson(
                 "http://localhost:11434/v1/chat/completions", "qwen3:4b", "sys", "prompt");
-        assertTrue(ynReq.contains("\"yes\"") && ynReq.contains("\"boolean\""), "Yes/No schema enforces boolean yes");
+        assertTrue(ynReq.contains("\"yes\"") && ynReq.contains("\"boolean\"") && ynReq.contains("\"max_tokens\":192"),
+                "Yes/No schema enforces boolean yes + max_tokens=192");
+        assertEquals(20000, offline.common.OfflineConfig.DEFAULT_LLM_TIMEOUT_MS,
+                "Default LLM timeout is 20000ms (20s)");
+        assertEquals("470+45tok",
+                LlmPromptAndProtocol.parseTokenUsage("{\"usage\":{\"prompt_tokens\":470,\"completion_tokens\":45,\"total_tokens\":515}}"),
+                "parseTokenUsage extracts prompt+completion tokens cleanly");
+        assertEquals("https://integrate.api.nvidia.com/v1/models",
+                LlmPromptAndProtocol.deriveModelsUrl("https://integrate.api.nvidia.com/v1/chat/completions"),
+                "deriveModelsUrl derives /v1/models cleanly for NVIDIA NIM");
+        assertEquals(Arrays.asList("meta/llama-3.3-70b-instruct", "qwen/qwen2.5-72b-instruct"),
+                LlmPromptAndProtocol.parseOpenAiModelsList("{\"data\":[{\"id\":\"qwen/qwen2.5-72b-instruct\"},{\"id\":\"meta/llama-3.3-70b-instruct\"}]}"),
+                "parseOpenAiModelsList parses and sorts OpenAI/NVIDIA model IDs");
+
+        // Verify "content": null does not grab "refusal" and NVIDIA NIM payload disables thinking in-game
+        String nullContentResp = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":null}}]}";
+        assertEquals("", LlmDecisionProvider.extractAssistantContent(nullContentResp),
+                "extractAssistantContent returns empty string when content is null (never grabs refusal)");
+        String nvidiaBody = LlmDecisionProvider.buildChatCompletionRequestJson(
+                "https://integrate.api.nvidia.com/v1/chat/completions", "qwen/qwen4-35b-a3b", "sys", "usr");
+        assertTrue(nvidiaBody.contains("\"chat_template_kwargs\":{\"enable_thinking\":false}"),
+                "NVIDIA NIM request disables thinking in-game via chat_template_kwargs");
         assertEquals(Boolean.TRUE, LlmDecisionProvider.parseYesNoChoice("{\"yes\": true}"), "parseYesNoChoice true");
         assertEquals(Boolean.FALSE, LlmDecisionProvider.parseYesNoChoice("<think>no</think>{\"yes\":false}"), "parseYesNoChoice false");
         assertTrue(LlmDecisionProvider.parseYesNoChoice("garbage") == null, "parseYesNoChoice invalid -> null");
@@ -1625,5 +1697,41 @@ public final class OfflineAiTest {
                 "Cloud LLM without API key MUST report MISSING_API_KEY");
 
         System.out.println("[PASS] testRiseBaseSelectionAndLanePlanning");
+    }
+
+    private static void testOptionalMoveLoopGuard() {
+        AiStateSerializer.resetDefenseTracking();
+        HeuristicDecisionProvider hd = new HeuristicDecisionProvider(AiDifficulty.HARD);
+        AiBoardSnapshot board = makeBoard(2, 4, 4, 3, Collections.emptyList(),
+                Arrays.asList(
+                        new LaneSnapshot(SIGNIZonePosition.LEFT, true, "OppL", 2, 5000, false),
+                        new LaneSnapshot(SIGNIZonePosition.CENTER, true, "OppC", 2, 8000, false),
+                        new LaneSnapshot(SIGNIZonePosition.RIGHT, true, "OppR", 2, 5000, false)
+                ));
+        AiPromptContext moveCtx = new AiPromptContext(PromptKind.TARGET_CARD, "Exchange", "Move opp SIGNI",
+                open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.MOVE, false);
+        List<AiCardOption> moveCands = Arrays.asList(
+                new AiCardOption(0, null, null, "OppC", "set", "SIGNI", 2, 8000, "RED", false,
+                        open.batoru.core.gameplay.GameConst.CardLocation.SIGNI_CENTER, false, false, false, false, false, false, false, false, false, false, ""),
+                new AiCardOption(1, null, null, "OppL", "set", "SIGNI", 2, 5000, "RED", false,
+                        open.batoru.core.gameplay.GameConst.CardLocation.SIGNI_LEFT, false, false, false, false, false, false, false, false, false, false, "")
+        );
+
+        List<Integer> p1 = hd.chooseCardIndices(board, moveCtx, moveCands, 0, 1);
+        List<Integer> z1 = hd.chooseZoneIndices(board,
+                new AiPromptContext(PromptKind.TARGET_ZONE, "Zone", "Pick zone", null, false),
+                Arrays.asList(
+                        new AiZoneOption(0, null, SIGNIZonePosition.LEFT, false, true, 5000, false, 2),
+                        new AiZoneOption(1, null, SIGNIZonePosition.RIGHT, false, true, 5000, false, 2)
+                ), 0, 1);
+        List<Integer> p2 = hd.chooseCardIndices(board, moveCtx, moveCands, 0, 1);
+        List<Integer> p3 = hd.chooseCardIndices(board, moveCtx, moveCands, 0, 1);
+
+        assertEquals(1, p1.size(), "1st optional MOVE pick selects 1 card");
+        assertEquals(1, z1.size(), "Opponent zone picker during MOVE selects 1 zone even when occupied");
+        assertEquals(1, p2.size(), "2nd optional MOVE pick selects 1 card");
+        assertEquals(0, p3.size(), "3rd optional MOVE pick in same turn returns [] to stop infinite ActionExchange loop");
+        AiStateSerializer.resetDefenseTracking();
+        System.out.println("[PASS] testOptionalMoveLoopGuard");
     }
 }

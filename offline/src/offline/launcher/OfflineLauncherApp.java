@@ -67,6 +67,7 @@ public final class OfflineLauncherApp extends Application {
 
     private static final String PRESET_OLLAMA = "Ollama (Local)";
     private static final String PRESET_GEMINI = "Gemini API";
+    private static final String PRESET_NVIDIA = "NVIDIA NIM API";
     private static final String PRESET_OPENAI = "OpenAI / Custom";
 
     private ComboBox<String> modeCombo;
@@ -151,7 +152,7 @@ public final class OfflineLauncherApp extends Application {
         llmGrid.setPadding(new Insets(8, 10, 8, 10));
         llmGrid.setStyle("-fx-background-color: #212631; -fx-background-radius: 8; -fx-border-color: #30363d; -fx-border-radius: 8;");
 
-        llmPresetCombo = new ComboBox<>(FXCollections.observableArrayList(PRESET_OLLAMA, PRESET_GEMINI, PRESET_OPENAI));
+        llmPresetCombo = new ComboBox<>(FXCollections.observableArrayList(PRESET_OLLAMA, PRESET_GEMINI, PRESET_NVIDIA, PRESET_OPENAI));
         llmPresetCombo.setValue(PRESET_OLLAMA);
         llmEndpointField = styledTextField(OfflineConfig.DEFAULT_LLM_ENDPOINT);
         GridPane.setHgrow(llmEndpointField, Priority.ALWAYS);
@@ -661,6 +662,16 @@ public final class OfflineLauncherApp extends Application {
             llmModelCombo.setItems(FXCollections.observableArrayList("gemini-2.5-flash", "gemini-2.0-flash"));
             llmModelCombo.setValue("gemini-2.5-flash");
             llmApiKeyField.setPromptText("Gemini API Key");
+        } else if (PRESET_NVIDIA.equals(preset)) {
+            llmEndpointField.setText("https://integrate.api.nvidia.com/v1/chat/completions");
+            llmModelCombo.setItems(FXCollections.observableArrayList(
+                    "qwen/qwen4-35b-a3b",
+                    "meta/llama-3.3-70b-instruct",
+                    "qwen/qwen2.5-72b-instruct",
+                    "nvidia/llama-3.1-nemotron-70b-instruct",
+                    "mistralai/mistral-small-24b-instruct"));
+            llmModelCombo.setValue("qwen/qwen4-35b-a3b");
+            llmApiKeyField.setPromptText("NVIDIA API Key (nvapi-...)");
         } else {
             llmEndpointField.setText("https://api.openai.com/v1/chat/completions");
             llmModelCombo.setItems(FXCollections.observableArrayList("gpt-4o-mini", "gpt-4.1-mini"));
@@ -732,21 +743,29 @@ public final class OfflineLauncherApp extends Application {
                 if (quickCloudCheck) {
                     return new LlmCheckResult(LlmStatus.OK, "Cloud LLM configured (" + mod + ")", List.of());
                 }
+                List<String> cloudModels = fetchCloudModels(client, ep, key);
                 String body = LlmDecisionProvider.buildChatCompletionRequestJson(
-                        ep, mod, "Reply ONLY JSON: {\"choice\":0}", "OPTIONS:\n0: OK");
+                        ep, mod, "Reply ONLY JSON: {\"choice\":0,\"stance\":\"TEMPO_PRESSURE\",\"plan\":\"ok\",\"reason\":\"ok\"}", "OPTIONS:\n0: OK");
                 HttpRequest req = HttpRequest.newBuilder()
                         .uri(URI.create(ep))
-                        .timeout(Duration.ofSeconds(6))
+                        .timeout(Duration.ofSeconds(8))
                         .header("Content-Type", "application/json")
                         .header("Authorization", "Bearer " + key)
                         .POST(HttpRequest.BodyPublishers.ofString(body))
                         .build();
                 HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
                 if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                    return new LlmCheckResult(LlmStatus.OK, "Cloud LLM OK (" + mod + ")", List.of());
+                    String msg = cloudModels.isEmpty()
+                            ? ("Cloud LLM OK (" + mod + ")")
+                            : ("Cloud LLM OK — " + cloudModels.size() + " model(s) loaded (" + mod + " ready!)");
+                    return new LlmCheckResult(LlmStatus.OK, msg, cloudModels);
+                }
+                if (resp.statusCode() == 404 && !cloudModels.isEmpty()) {
+                    return new LlmCheckResult(LlmStatus.MODEL_MISSING,
+                            "Model '" + mod + "' returned 404 — loaded " + cloudModels.size() + " available model(s) into dropdown.", cloudModels);
                 }
                 return new LlmCheckResult(LlmStatus.UNREACHABLE,
-                        "Cloud LLM returned HTTP " + resp.statusCode(), List.of());
+                        "Cloud LLM returned HTTP " + resp.statusCode(), cloudModels);
             }
         } catch (Exception ex) {
             if (LlmDecisionProvider.isOllamaEndpoint(ep)) {
@@ -756,6 +775,24 @@ public final class OfflineLauncherApp extends Application {
             return new LlmCheckResult(LlmStatus.UNREACHABLE,
                     "Connection failed: " + ex.getClass().getSimpleName(), List.of());
         }
+    }
+
+    private static List<String> fetchCloudModels(HttpClient client, String endpoint, String apiKey) {
+        try {
+            String modelsUrl = offline.ai.LlmPromptAndProtocol.deriveModelsUrl(endpoint);
+            if (modelsUrl.isEmpty()) return List.of();
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(modelsUrl))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Authorization", "Bearer " + apiKey)
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                return offline.ai.LlmPromptAndProtocol.parseOpenAiModelsList(resp.body());
+            }
+        } catch (Exception ignored) {}
+        return List.of();
     }
 
     private void testLlmConnection() {
@@ -770,15 +807,21 @@ public final class OfflineLauncherApp extends Application {
             LlmCheckResult res = checkLlmAvailability(endpoint, model, apiKey, false);
             Platform.runLater(() -> {
                 llmTestBtn.setDisable(false);
-                if (res.status == LlmStatus.OK) {
-                    if (!res.installedModels.isEmpty()) {
-                        List<String> merged = new ArrayList<>(res.installedModels);
+                if (!res.installedModels.isEmpty()) {
+                    List<String> merged = new ArrayList<>(res.installedModels);
+                    if (LlmDecisionProvider.isOllamaEndpoint(endpoint)) {
                         for (String rec : Arrays.asList("qwen3:4b", "qwen2.5:3b", "gemma3:4b", "qwen2.5:7b")) {
                             if (!merged.contains(rec)) merged.add(rec);
                         }
-                        llmModelCombo.setItems(FXCollections.observableArrayList(merged));
-                        llmModelCombo.setValue(model);
                     }
+                    llmModelCombo.setItems(FXCollections.observableArrayList(merged));
+                    if (merged.contains(model)) {
+                        llmModelCombo.setValue(model);
+                    } else {
+                        llmModelCombo.setValue(merged.get(0));
+                    }
+                }
+                if (res.status == LlmStatus.OK) {
                     statusLabel.setStyle("-fx-text-fill: #3fb950; -fx-font-size: 12px;");
                 } else if (res.status == LlmStatus.MODEL_MISSING || res.status == LlmStatus.MISSING_API_KEY) {
                     statusLabel.setStyle("-fx-text-fill: #d29922; -fx-font-size: 12px;");

@@ -43,53 +43,73 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
     private static final String SYSTEM_PROMPT =
             "You are a competitive WIXOSS TCG AI using 2-Turn Lookahead (Turn T offense + Turn T+1 survival). "
                     + "Follow PLAYBOOK combos and read the real card effect text after '::' on each OPTION so you pilot any deck accurately. "
-                    + "Respect WIXOSS rules: ALWAYS play permanent game-long Emblem ARTS (tagged Emblem) FIRST on Turn 1; "
+                    + "Respect WIXOSS rules: Playing SIGNI from hand is FREE (0 Ener) up to LRIG Level & Limit — NEVER pass Main Phase with playable SIGNI and open lanes; "
+                    + "Each normal SIGNI deals 1 damage (regardless of power) unless it has Double Crush; "
+                    + "SIGNI on board CANNOT block LRIG attacks — keep your last GUARD/Servant in HAND (never play it to field unless closing lethal); "
+                    + "In DEFENSE step (ATTACK_DEF), NOW is your ONLY chance to use Defense ARTS — NEVER press PASS when facing lethal or holding playable Defense ARTS; "
+                    + "ALWAYS play permanent game-long Emblem ARTS (tagged Emblem) FIRST on Turn 1; "
                     + "protect Ener/colors for next LRIG Grow (up to Lv3), use draw/search/setup before committing SIGNI, "
                     + "save Defense ARTS for opponent's Attack Phase unless closing lethal, and conserve Ener/ARTS for Turn T+1 when low on Life. "
                     + "You may override heuristic scores when PLAYBOOK synergy or real card text makes another option stronger. "
-                    + "Reply ONLY with compact JSON: {\"choice\": <index>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<max 8 words>\"}";
+                    + "Reply ONLY with compact JSON: {\"choice\": <index>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<max 8 words>\", \"reason\": \"<short tactical reason>\"}";
 
     private static final String OVERLAY_MULTI_SYSTEM_PROMPT =
             "You are a competitive WIXOSS TCG AI resolving a card/mode selection prompt. "
                     + "Follow PLAYBOOK strategy, Ener color/Grow needs, and the exact prompt instruction and card texts. "
+                    + "Charging a card to Ener removes it from hand (never charge your only GUARD/Servant). Prefer higher (heuristic=...) options unless a combo requires otherwise. "
                     + "Pick strictly between minPicks and maxPicks distinct valid indices from OPTIONS. "
-                    + "Reply ONLY with JSON: {\"choices\": [<indices>]}";
+                    + "Reply ONLY with JSON: {\"choices\": [<indices>], \"reason\": \"<short reason>\"}";
 
     private static final String OVERLAY_YESNO_SYSTEM_PROMPT =
             "You are a competitive WIXOSS TCG AI deciding whether to activate an optional card effect. "
                     + "Follow PLAYBOOK strategy and the current board state. Say false if the cost hurts your Grow/Defense or yields no value. "
-                    + "Reply ONLY with JSON: {\"yes\": true|false}";
+                    + "Reply ONLY with JSON: {\"yes\": true|false, \"reason\": \"<short reason>\"}";
 
     public static final class LlmChoiceResult {
         public final int choiceIndex;
         public final AiTurnLookahead.StrategicStance stance;
         public final String plan;
+        public final String reason;
         public long latencyMs;
+        public String tokenUsage = "";
 
         public LlmChoiceResult(int choiceIndex, AiTurnLookahead.StrategicStance stance, String plan) {
+            this(choiceIndex, stance, plan, "");
+        }
+
+        public LlmChoiceResult(int choiceIndex, AiTurnLookahead.StrategicStance stance, String plan, String reason) {
             this.choiceIndex = choiceIndex;
             this.stance = stance;
             this.plan = plan != null ? plan : "";
+            this.reason = reason != null ? reason : "";
         }
     }
 
     private static final class OverlayMultiResult {
         final List<Integer> choices;
         final long latencyMs;
+        final String reason;
+        final String tokenUsage;
 
-        OverlayMultiResult(List<Integer> choices, long latencyMs) {
+        OverlayMultiResult(List<Integer> choices, long latencyMs, String reason, String tokenUsage) {
             this.choices = choices;
             this.latencyMs = latencyMs;
+            this.reason = reason != null ? reason : "";
+            this.tokenUsage = tokenUsage != null ? tokenUsage : "";
         }
     }
 
     private static final class OverlayYesNoResult {
         final Boolean yes;
         final long latencyMs;
+        final String reason;
+        final String tokenUsage;
 
-        OverlayYesNoResult(Boolean yes, long latencyMs) {
+        OverlayYesNoResult(Boolean yes, long latencyMs, String reason, String tokenUsage) {
             this.yes = yes;
             this.latencyMs = latencyMs;
+            this.reason = reason != null ? reason : "";
+            this.tokenUsage = tokenUsage != null ? tokenUsage : "";
         }
     }
 
@@ -191,8 +211,13 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
                         AiTurnLookahead.overrideActiveStance(state, res.stance, res.plan, difficulty, true);
                     }
                     AiFreeAction chosen = legalActions.get(origIdx);
+                    if (shouldGuardrailLlmChoice(state, legalActions, chosen)) {
+                        System.out.println("[AI-LLM] Guardrail overrode '" + chosen.label + "' -> Heuristic");
+                        return fallback.chooseFreeAction(state, legalActions);
+                    }
                     String stanceTag = (res.stance != null) ? (" [" + res.stance.name() + "]") : "";
-                    System.out.println("[AI-LLM] Chose #" + origIdx + stanceTag + " (" + res.latencyMs + "ms): " + chosen.label);
+                    System.out.println("[AI-LLM] Chose #" + origIdx + stanceTag + " (" + formatMetrics(res.latencyMs, res.tokenUsage) + "): "
+                            + chosen.label + formatReasonSuffix(res.reason));
                     return chosen;
                 }
             }
@@ -269,7 +294,8 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
                 List<Integer> validated = validateMultiIndices(res.choices, candidates.size(), effMin, effMax);
                 if (validated != null) {
                     System.out.println("[AI-LLM] Overlay " + (ctx != null ? ctx.kind : "CARD")
-                            + " (" + res.latencyMs + "ms) -> " + describePickedCards(candidates, validated));
+                            + " (" + formatMetrics(res.latencyMs, res.tokenUsage) + ") -> " + describePickedCards(candidates, validated)
+                            + formatReasonSuffix(res.reason));
                     return validated;
                 }
             }
@@ -329,7 +355,8 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             pendingOverlayKey = null;
             pendingYesNoFuture = null;
             if (res != null && res.yes != null) {
-                System.out.println("[AI-LLM] Yes/No (" + res.latencyMs + "ms) -> " + (res.yes ? "YES" : "NO"));
+                System.out.println("[AI-LLM] Yes/No (" + formatMetrics(res.latencyMs, res.tokenUsage) + ") -> " + (res.yes ? "YES" : "NO")
+                        + formatReasonSuffix(res.reason));
                 return res.yes;
             }
             return fallback.chooseYesNo(state, ctx);
@@ -370,7 +397,8 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             if (res != null && res.choices != null) {
                 List<Integer> validated = validateMultiIndices(res.choices, enabledModes.size(), effMin, effMax);
                 if (validated != null) {
-                    System.out.println("[AI-LLM] ModeChoice (" + res.latencyMs + "ms) -> " + validated);
+                    System.out.println("[AI-LLM] ModeChoice (" + formatMetrics(res.latencyMs, res.tokenUsage) + ") -> " + validated
+                            + formatReasonSuffix(res.reason));
                     return validated;
                 }
             }
@@ -426,7 +454,8 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             if (res != null && res.choices != null) {
                 List<Integer> validated = validateMultiIndices(res.choices, options.size(), effMin, effMin);
                 if (validated != null && !validated.isEmpty()) {
-                    System.out.println("[AI-LLM] Catalog (" + res.latencyMs + "ms) -> " + validated);
+                    System.out.println("[AI-LLM] Catalog (" + formatMetrics(res.latencyMs, res.tokenUsage) + ") -> " + validated
+                            + formatReasonSuffix(res.reason));
                     return validated;
                 }
             }
@@ -475,6 +504,7 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             LlmChoiceResult parsed = parseChoiceWithPlan(content, optionCount);
             if (parsed != null && parsed.choiceIndex >= 0) {
                 parsed.latencyMs = (System.nanoTime() - startNs) / 1_000_000L;
+                parsed.tokenUsage = LlmPromptAndProtocol.parseTokenUsage(respBody);
                 resetFailures();
                 return parsed;
             }
@@ -497,7 +527,8 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             if (parsed != null) {
                 long ms = (System.nanoTime() - startNs) / 1_000_000L;
                 resetFailures();
-                return new OverlayMultiResult(parsed, ms);
+                return new OverlayMultiResult(parsed, ms, LlmPromptAndProtocol.parseReason(content),
+                        LlmPromptAndProtocol.parseTokenUsage(respBody));
             }
             recordFailure("Unparseable LLM multi-choice: " + LlmPromptAndProtocol.truncate(content, 80));
             return null;
@@ -518,7 +549,8 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
             if (ans != null) {
                 long ms = (System.nanoTime() - startNs) / 1_000_000L;
                 resetFailures();
-                return new OverlayYesNoResult(ans, ms);
+                return new OverlayYesNoResult(ans, ms, LlmPromptAndProtocol.parseReason(content),
+                        LlmPromptAndProtocol.parseTokenUsage(respBody));
             }
             recordFailure("Unparseable LLM yes/no: " + LlmPromptAndProtocol.truncate(content, 80));
             return null;
@@ -548,7 +580,7 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
     private void preWarmLocalOllama() {
         try {
             String body = buildChatCompletionRequestJson(endpoint, model,
-                    "Reply ONLY JSON: {\"choice\":0,\"stance\":\"TEMPO_PRESSURE\",\"plan\":\"ready\"}", "OPTIONS:\n0: READY");
+                    "Reply ONLY JSON: {\"choice\":0,\"stance\":\"TEMPO_PRESSURE\",\"plan\":\"ready\",\"reason\":\"ok\"}", "OPTIONS:\n0: READY");
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(endpoint))
                     .timeout(Duration.ofMillis(Math.max(25000, timeoutMs)))
@@ -567,6 +599,33 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
     private void resetFailures() {
         consecutiveFailures = 0;
         cooldownUntilMs = 0L;
+    }
+
+    private static String formatReasonSuffix(String reason) {
+        return (reason != null && !reason.isEmpty()) ? (" | reason: " + reason) : "";
+    }
+
+    private static String formatMetrics(long latencyMs, String tokenUsage) {
+        return (tokenUsage != null && !tokenUsage.isEmpty())
+                ? (latencyMs + "ms, " + tokenUsage)
+                : (latencyMs + "ms");
+    }
+
+    /** Prevents 4B/reasoning LLMs from passing Defense step over high-value Defense ARTS or dumping the last Guard onto T1 field. */
+    private static boolean shouldGuardrailLlmChoice(AiBoardSnapshot state, List<AiFreeAction> legalActions, AiFreeAction chosen) {
+        if (state == null || chosen == null) return false;
+        if (chosen.kind == FreeActionKind.PASS_PHASE && state.phase == open.batoru.core.gameplay.GameConst.GamePhase.ATTACK_DEF) {
+            for (AiFreeAction a : legalActions) {
+                if (a.kind == FreeActionKind.USE_LRIG_DECK_ABILITY && a.heuristicScore >= 40.0) {
+                    return true;
+                }
+            }
+        }
+        if (chosen.kind == FreeActionKind.PLAY_SIGNI && chosen.label != null && chosen.label.contains("Servant")
+                && state.ownServantsInHand <= 1 && chosen.heuristicScore < 0.0) {
+            return true;
+        }
+        return false;
     }
 
     private boolean isInFailureCooldown() {

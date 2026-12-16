@@ -348,6 +348,9 @@ public final class AiDeckAnalyzer {
 
             if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
                 String content = LlmDecisionProvider.extractAssistantContent(resp.body());
+                if (content != null) {
+                    content = content.replaceAll("(?is)<think>[\\s\\S]*?</think>", "").trim();
+                }
                 AiDeckPlaybook llmPart = AiDeckPlaybook.fromLlmJson(content, staticPb.deckHash, staticPb.lrigName, effModel);
                 if (llmPart != null) {
                     AiDeckPlaybook sanitized = sanitizeLlmPlaybookAgainstDeck(llmPart, mainSets, lrigSets);
@@ -443,10 +446,15 @@ public final class AiDeckAnalyzer {
     }
 
     public static String buildAnalysisRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt) {
+        return buildAnalysisRequestJson(endpointUrl, model, systemPrompt, userPrompt, OfflineConfig.shouldThinkInAnalysis());
+    }
+
+    public static String buildAnalysisRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt, boolean enableThink) {
+        int maxTokens = enableThink ? 768 : 300;
         StringBuilder sb = new StringBuilder(1024);
         sb.append("{\"model\":\"").append(JsonUtil.escape(model)).append("\",")
           .append("\"temperature\":0.1,")
-          .append("\"max_tokens\":300,");
+          .append("\"max_tokens\":").append(maxTokens).append(",");
         if (LlmDecisionProvider.isOllamaEndpoint(endpointUrl)) {
             sb.append("\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"wixoss_deck_playbook\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{")
               .append("\"archetype\":{\"type\":\"string\"},")
@@ -456,10 +464,17 @@ public final class AiDeckAnalyzer {
               .append("\"enerPriority\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},")
               .append("\"keyCards\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},")
               .append("\"artsTiming\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\",\"enum\":[\"MAIN_EARLY\",\"MAIN_MID\",\"ATTACK_FINISHER\",\"DEFENSE_SAVE\"]}}")
-              .append("},\"required\":[\"archetype\",\"gameplan\",\"combos\",\"mulliganKeep\",\"enerPriority\",\"keyCards\",\"artsTiming\"],\"additionalProperties\":false}}},")
-              .append("\"think\":false,\"reasoning_effort\":\"none\",\"keep_alive\":\"15m\",");
+              .append("},\"required\":[\"archetype\",\"gameplan\",\"combos\",\"mulliganKeep\",\"enerPriority\",\"keyCards\",\"artsTiming\"],\"additionalProperties\":false}}},");
+            if (enableThink) {
+                sb.append("\"think\":true,\"reasoning_effort\":\"low\",\"keep_alive\":\"15m\",");
+            } else {
+                sb.append("\"think\":false,\"reasoning_effort\":\"none\",\"keep_alive\":\"15m\",");
+            }
         } else {
             sb.append("\"response_format\":{\"type\":\"json_object\"},");
+            if (LlmPromptAndProtocol.isNvidiaEndpoint(endpointUrl)) {
+                sb.append("\"chat_template_kwargs\":{\"enable_thinking\":").append(enableThink).append("},");
+            }
         }
         sb.append("\"messages\":[")
           .append("{\"role\":\"system\",\"content\":\"").append(JsonUtil.escape(systemPrompt)).append("\"},")

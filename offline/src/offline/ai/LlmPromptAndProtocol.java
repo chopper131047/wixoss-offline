@@ -25,14 +25,18 @@ import java.util.regex.Pattern;
  */
 public final class LlmPromptAndProtocol {
 
-    private static final Pattern CHOICE_INT_PATTERN = Pattern.compile("\"choice\"\\s*:\\s*(-?\\d+)");
+    private static final Pattern CHOICE_INT_PATTERN = Pattern.compile("\"choice\"\\s*:\\s*\"?(-?\\d+)\"?");
     private static final Pattern STANCE_STR_PATTERN = Pattern.compile("\"stance\"\\s*:\\s*\"([^\"]+)\"");
     private static final Pattern PLAN_STR_PATTERN = Pattern.compile("\"plan\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern REASON_STR_PATTERN = Pattern.compile("\"reason\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
     private static final Pattern CHOICES_ARR_PATTERN = Pattern.compile("\"choices\"\\s*:\\s*\\[([^\\]]*)\\]");
     private static final Pattern YES_BOOL_PATTERN = Pattern.compile("\"yes\"\\s*:\\s*(true|false)", Pattern.CASE_INSENSITIVE);
     private static final Pattern ANY_INT_PATTERN = Pattern.compile("-?\\d+");
     private static final Pattern THINK_BLOCK_PATTERN = Pattern.compile("<think>[\\s\\S]*?</think>", Pattern.CASE_INSENSITIVE);
     private static final Pattern OLLAMA_TAG_NAME_PATTERN = Pattern.compile("\"name\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern OPENAI_MODEL_ID_PATTERN = Pattern.compile("\"id\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern PROMPT_TOKENS_PATTERN = Pattern.compile("\"prompt_tokens\"\\s*:\\s*(\\d+)");
+    private static final Pattern COMPLETION_TOKENS_PATTERN = Pattern.compile("\"completion_tokens\"\\s*:\\s*(\\d+)");
 
     private LlmPromptAndProtocol() {}
 
@@ -73,7 +77,7 @@ public final class LlmPromptAndProtocol {
             }
             sb.append("\n");
         }
-        sb.append("Reply ONLY JSON: {\"choice\": <index>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<max 8 words>\"}");
+        sb.append("Reply ONLY JSON: {\"choice\": <index>, \"stance\": \"ALL_IN_LETHAL|TEMPO_PRESSURE|GROW_RAMP|CONSERVE_DEFENSE\", \"plan\": \"<max 8 words>\", \"reason\": \"<short tactical reason>\"}");
         return sb.toString();
     }
 
@@ -100,7 +104,9 @@ public final class LlmPromptAndProtocol {
                     + "DO NOT include Lv1 SIGNI, GUARD/Servants, or mulliganKeep cards in choices - leave them OUT to KEEP them! "
                     + "Return {\"choices\": []} if your hand is already playable.");
         } else if (ctx != null && ctx.kind == PromptKind.ENER_CHARGE) {
-            sb.append("\nNOTE: Select 0 or 1 card to put into your Ener Zone. Check nextGrow colors & PLAYBOOK ENER_TARGETS.");
+            sb.append("\nNOTE: Select 0 or 1 card to move from HAND to Ener Zone (removes it from hand; keep your GUARD/Servant). Prefer higher (heuristic=...) options.");
+        } else if (ctx != null && ctx.kind == PromptKind.DISCARD) {
+            sb.append("\nNOTE: Keep your last GUARD/Servant in HAND to block LRIG attacks (do not discard it unless forced). Prefer higher (heuristic=...) options.");
         }
         sb.append("\nOPTIONS:\n");
         int textCap = isLocal ? 75 : 120;
@@ -115,11 +121,15 @@ public final class LlmPromptAndProtocol {
             if (c.isServant) sb.append(" GUARD");
             if (c.location != null) sb.append(" @").append(c.location.name());
             sb.append("]");
+            if (ctx != null) {
+                double hScore = HeuristicDecisionProvider.scoreCardOption(state, ctx, c);
+                sb.append(" (heuristic=").append(String.format("%.1f", hScore)).append(")");
+            }
             String cleanText = AiAbilityClassifier.cleanCardTextForPrompt(c.abilitySummary, textCap);
             if (!cleanText.isEmpty()) sb.append(" :: ").append(cleanText);
             sb.append("\n");
         }
-        sb.append("Reply ONLY JSON: {\"choices\": [<").append(minPicks).append("..").append(maxPicks).append(" indices>]}");
+        sb.append("Reply ONLY JSON: {\"choices\": [<").append(minPicks).append("..").append(maxPicks).append(" indices>], \"reason\": \"<short reason>\"}");
         return sb.toString();
     }
 
@@ -137,7 +147,7 @@ public final class LlmPromptAndProtocol {
         for (int i = 0; i < enabledModes.size(); i++) {
             sb.append(i).append(": ").append(AiAbilityClassifier.cleanCardTextForPrompt(enabledModes.get(i), 150)).append("\n");
         }
-        sb.append("Reply ONLY JSON: {\"choices\": [<").append(minPicks).append("..").append(maxPicks).append(" indices>]}");
+        sb.append("Reply ONLY JSON: {\"choices\": [<").append(minPicks).append("..").append(maxPicks).append(" indices>], \"reason\": \"<short reason>\"}");
         return sb.toString();
     }
 
@@ -163,7 +173,7 @@ public final class LlmPromptAndProtocol {
             if (!cleanText.isEmpty()) sb.append(" :: ").append(cleanText);
             sb.append("\n");
         }
-        sb.append("Reply ONLY JSON: {\"choices\": [<").append(minPicks).append(" index(es)>]}");
+        sb.append("Reply ONLY JSON: {\"choices\": [<").append(minPicks).append(" index(es)>], \"reason\": \"<short reason>\"}");
         return sb.toString();
     }
 
@@ -179,7 +189,7 @@ public final class LlmPromptAndProtocol {
         if (ctx != null && !ctx.description.isEmpty()) {
             sb.append("\nEFFECT: ").append(AiAbilityClassifier.cleanCardTextForPrompt(ctx.description, 200));
         }
-        sb.append("\nReply ONLY JSON: {\"yes\": true|false}");
+        sb.append("\nReply ONLY JSON: {\"yes\": true|false, \"reason\": \"<short reason>\"}");
         return sb.toString();
     }
 
@@ -290,6 +300,11 @@ public final class LlmPromptAndProtocol {
         return low.contains(":11434") || low.contains(":11435") || low.contains("ollama");
     }
 
+    public static boolean isNvidiaEndpoint(String endpointUrl) {
+        if (endpointUrl == null) return false;
+        return endpointUrl.trim().toLowerCase(Locale.ROOT).contains("nvidia.com");
+    }
+
     public static String deriveOllamaTagsUrl(String endpointUrl) {
         if (endpointUrl == null || endpointUrl.trim().isEmpty()) {
             return "http://localhost:11434/api/tags";
@@ -318,43 +333,92 @@ public final class LlmPromptAndProtocol {
         return models;
     }
 
+    /** Derives the OpenAI-compatible {@code /models} URL from a {@code /chat/completions} endpoint. */
+    public static String deriveModelsUrl(String endpointUrl) {
+        if (endpointUrl == null || endpointUrl.trim().isEmpty()) return "";
+        String trimmed = endpointUrl.trim();
+        int idx = trimmed.indexOf("/chat/completions");
+        if (idx >= 0) {
+            return trimmed.substring(0, idx) + "/models";
+        }
+        return trimmed.endsWith("/") ? (trimmed + "models") : (trimmed + "/models");
+    }
+
+    /** Parses model IDs from an OpenAI-compatible {@code GET /v1/models} JSON response. */
+    public static List<String> parseOpenAiModelsList(String jsonBody) {
+        List<String> models = new ArrayList<>();
+        if (jsonBody == null || jsonBody.isEmpty()) return models;
+        Matcher m = OPENAI_MODEL_ID_PATTERN.matcher(jsonBody);
+        while (m.find()) {
+            String id = m.group(1).trim();
+            if (!id.isEmpty() && !models.contains(id)) {
+                models.add(id);
+            }
+        }
+        java.util.Collections.sort(models);
+        return models;
+    }
+
     public static String buildChatCompletionRequestJson(String model, String systemPrompt, String userPrompt) {
         return buildChatCompletionRequestJson(OfflineConfig.DEFAULT_LLM_ENDPOINT, model, systemPrompt, userPrompt);
     }
 
     public static String buildChatCompletionRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt) {
+        return buildChatCompletionRequestJson(endpointUrl, model, systemPrompt, userPrompt, OfflineConfig.shouldThinkInGame());
+    }
+
+    public static String buildChatCompletionRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt, boolean enableThink) {
         String schema = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"wixoss_move\",\"strict\":true,"
                 + "\"schema\":{\"type\":\"object\",\"properties\":{\"choice\":{\"type\":\"integer\"},"
                 + "\"stance\":{\"type\":\"string\",\"enum\":[\"ALL_IN_LETHAL\",\"TEMPO_PRESSURE\",\"GROW_RAMP\",\"CONSERVE_DEFENSE\"]},"
-                + "\"plan\":{\"type\":\"string\"}},\"required\":[\"choice\",\"stance\",\"plan\"],\"additionalProperties\":false}}}";
-        return buildCompletionEnvelope(endpointUrl, model, systemPrompt, userPrompt, 72, schema);
+                + "\"plan\":{\"type\":\"string\"},"
+                + "\"reason\":{\"type\":\"string\"}},\"required\":[\"choice\",\"stance\",\"plan\",\"reason\"],\"additionalProperties\":false}}}";
+        return buildCompletionEnvelope(endpointUrl, model, systemPrompt, userPrompt, 256, schema, enableThink);
     }
 
     public static String buildMultiChoiceRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt) {
+        return buildMultiChoiceRequestJson(endpointUrl, model, systemPrompt, userPrompt, OfflineConfig.shouldThinkInGame());
+    }
+
+    public static String buildMultiChoiceRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt, boolean enableThink) {
         String schema = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"wixoss_choices\",\"strict\":true,"
-                + "\"schema\":{\"type\":\"object\",\"properties\":{\"choices\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},"
-                + "\"required\":[\"choices\"],\"additionalProperties\":false}}}";
-        return buildCompletionEnvelope(endpointUrl, model, systemPrompt, userPrompt, 48, schema);
+                + "\"schema\":{\"type\":\"object\",\"properties\":{\"choices\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},"
+                + "\"reason\":{\"type\":\"string\"}},"
+                + "\"required\":[\"choices\",\"reason\"],\"additionalProperties\":false}}}";
+        return buildCompletionEnvelope(endpointUrl, model, systemPrompt, userPrompt, 320, schema, enableThink);
     }
 
     public static String buildYesNoRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt) {
+        return buildYesNoRequestJson(endpointUrl, model, systemPrompt, userPrompt, OfflineConfig.shouldThinkInGame());
+    }
+
+    public static String buildYesNoRequestJson(String endpointUrl, String model, String systemPrompt, String userPrompt, boolean enableThink) {
         String schema = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"wixoss_yesno\",\"strict\":true,"
-                + "\"schema\":{\"type\":\"object\",\"properties\":{\"yes\":{\"type\":\"boolean\"}},"
-                + "\"required\":[\"yes\"],\"additionalProperties\":false}}}";
-        return buildCompletionEnvelope(endpointUrl, model, systemPrompt, userPrompt, 24, schema);
+                + "\"schema\":{\"type\":\"object\",\"properties\":{\"yes\":{\"type\":\"boolean\"},"
+                + "\"reason\":{\"type\":\"string\"}},"
+                + "\"required\":[\"yes\",\"reason\"],\"additionalProperties\":false}}}";
+        return buildCompletionEnvelope(endpointUrl, model, systemPrompt, userPrompt, 192, schema, enableThink);
     }
 
     private static String buildCompletionEnvelope(String endpointUrl, String model, String systemPrompt,
-                                                  String userPrompt, int maxTokens, String ollamaJsonSchema) {
+                                                  String userPrompt, int maxTokens, String ollamaJsonSchema, boolean enableThink) {
+        int effectiveMaxTokens = enableThink ? Math.max(maxTokens, 512) : maxTokens;
         StringBuilder sb = new StringBuilder(512);
         sb.append("{\"model\":\"").append(JsonUtil.escape(model)).append("\",")
           .append("\"temperature\":0.1,")
-          .append("\"max_tokens\":").append(maxTokens).append(",");
+          .append("\"max_tokens\":").append(effectiveMaxTokens).append(",");
         if (isOllamaEndpoint(endpointUrl)) {
-            sb.append("\"response_format\":").append(ollamaJsonSchema).append(",")
-              .append("\"think\":false,\"reasoning_effort\":\"none\",\"keep_alive\":\"15m\",");
+            sb.append("\"response_format\":").append(ollamaJsonSchema).append(",");
+            if (enableThink) {
+                sb.append("\"think\":true,\"reasoning_effort\":\"low\",\"keep_alive\":\"15m\",");
+            } else {
+                sb.append("\"think\":false,\"reasoning_effort\":\"none\",\"keep_alive\":\"15m\",");
+            }
         } else {
             sb.append("\"response_format\":{\"type\":\"json_object\"},");
+            if (isNvidiaEndpoint(endpointUrl)) {
+                sb.append("\"chat_template_kwargs\":{\"enable_thinking\":").append(enableThink).append("},");
+            }
         }
         sb.append("\"messages\":[")
           .append("{\"role\":\"system\",\"content\":\"").append(JsonUtil.escape(systemPrompt)).append("\"},")
@@ -367,16 +431,34 @@ public final class LlmPromptAndProtocol {
 
     public static String extractAssistantContent(String jsonBody) {
         if (jsonBody == null || jsonBody.isEmpty()) return "";
-        int keyIdx = jsonBody.indexOf("\"content\"");
-        if (keyIdx < 0) return jsonBody;
-        int colon = jsonBody.indexOf(':', keyIdx + 9);
-        if (colon < 0) return jsonBody;
-        int startQuote = jsonBody.indexOf('"', colon + 1);
-        if (startQuote < 0) return jsonBody;
+        String content = extractJsonStringField(jsonBody, "\"content\"");
+        if (content != null && !content.isEmpty()) {
+            return content;
+        }
+        String reasoning = extractJsonStringField(jsonBody, "\"reasoning_content\"");
+        if (reasoning != null && !reasoning.isEmpty()) {
+            return reasoning;
+        }
+        return jsonBody.contains("\"content\"") ? "" : jsonBody;
+    }
+
+    private static String extractJsonStringField(String jsonBody, String quotedKey) {
+        int keyIdx = jsonBody.indexOf(quotedKey);
+        if (keyIdx < 0) return null;
+        int colon = jsonBody.indexOf(':', keyIdx + quotedKey.length());
+        if (colon < 0) return null;
+        int pos = colon + 1;
+        while (pos < jsonBody.length() && Character.isWhitespace(jsonBody.charAt(pos))) {
+            pos++;
+        }
+        // Only parse if the JSON value is actually a string (never skip past null to grab another key like "refusal")
+        if (pos >= jsonBody.length() || jsonBody.charAt(pos) != '"') {
+            return null;
+        }
 
         StringBuilder out = new StringBuilder();
         boolean escaped = false;
-        for (int i = startQuote + 1; i < jsonBody.length(); i++) {
+        for (int i = pos + 1; i < jsonBody.length(); i++) {
             char ch = jsonBody.charAt(i);
             if (escaped) {
                 switch (ch) {
@@ -413,7 +495,22 @@ public final class LlmPromptAndProtocol {
         if (pm.find()) {
             plan = truncate(pm.group(1).trim(), 90);
         }
-        return new LlmChoiceResult(idx, stance, plan);
+        String reason = parseReason(cleaned);
+        return new LlmChoiceResult(idx, stance, plan, reason);
+    }
+
+    /** Extracts optional {@code "reason"} string from an LLM JSON reply, stripping any {@code <think>} block. */
+    public static String parseReason(String content) {
+        if (content == null || content.isEmpty()) return "";
+        String cleaned = THINK_BLOCK_PATTERN.matcher(content).replaceAll("").trim();
+        Matcher rm = REASON_STR_PATTERN.matcher(cleaned);
+        if (!rm.find()) return "";
+        String raw = rm.group(1)
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+                .replace("\\n", " ")
+                .trim();
+        return truncate(raw, 140);
     }
 
     public static int parseSingleChoiceIndex(String content, int maxExclusive) {
@@ -476,6 +573,20 @@ public final class LlmPromptAndProtocol {
         if ("true".equals(low) || "yes".equals(low)) return Boolean.TRUE;
         if ("false".equals(low) || "no".equals(low)) return Boolean.FALSE;
         return null;
+    }
+
+    /** Extracts compact token usage string (e.g. "470+45tok") from OpenAI/Ollama JSON response. */
+    public static String parseTokenUsage(String jsonBody) {
+        if (jsonBody == null || jsonBody.isEmpty()) return "";
+        Matcher pm = PROMPT_TOKENS_PATTERN.matcher(jsonBody);
+        Matcher cm = COMPLETION_TOKENS_PATTERN.matcher(jsonBody);
+        if (pm.find() && cm.find()) {
+            return pm.group(1) + "+" + cm.group(1) + "tok";
+        }
+        if (cm.find()) {
+            return cm.group(1) + "tok";
+        }
+        return "";
     }
 
     public static String truncate(String s, int max) {

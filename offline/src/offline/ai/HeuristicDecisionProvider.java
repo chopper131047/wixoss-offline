@@ -75,6 +75,14 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
             int maxSafePull = (state.ownHandCount <= 1) ? effMax : Math.max(1, state.ownEnerTotal - keepEner);
             effMax = Math.min(effMax, maxSafePull);
         }
+        // Prevent infinite optional repeat-MOVE loops (e.g. ActionExchange with min=0)
+        if (effMin == 0 && state != null && ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.MOVE) {
+            if (AiStateSerializer.wasMoveZoneSkippedThisTurn(state.turnCount)
+                    || AiStateSerializer.getMoveTargetPicksThisTurn(state.turnCount) >= 2) {
+                logWhy("CardPicker (" + ctx.kind + ", hint=MOVE): stopped optional repeat move loop");
+                return result;
+            }
+        }
         // During Guard step: Guard when vulnerable, SKIP Guard when already protected from LRIG damage!
         if ((state != null && state.guardStep) || ctx.kind == PromptKind.GUARD_YES_NO) {
             if (AiBoardEvaluator.shouldGuard(state, difficulty)) {
@@ -131,23 +139,7 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
 
         List<ScoredIndex> scored = new ArrayList<>(candidates.size());
         for (AiCardOption c : candidates) {
-            double s;
-            switch (ctx.kind) {
-                case MULLIGAN:
-                    s = AiBoardEvaluator.scoreMulliganReturn(state, c);
-                    break;
-                case ENER_CHARGE:
-                    s = AiBoardEvaluator.scoreEnerCharge(state, c);
-                    break;
-                case DISCARD:
-                    s = isRummageDiscard
-                            ? AiBoardEvaluator.scoreHandCycleReturn(state, c)
-                            : AiBoardEvaluator.scoreDiscard(state, c);
-                    break;
-                default:
-                    s = AiBoardEvaluator.scoreTargetCard(state, ctx, c, ctx.targetHint);
-                    break;
-            }
+            double s = scoreCardOption(state, ctx, c, isRummageDiscard);
             scored.add(new ScoredIndex(c.index, s + noise(jitter)));
         }
         scored.sort(Comparator.comparingDouble((ScoredIndex si) -> si.score).reversed());
@@ -163,6 +155,10 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
                     result.add(si.index);
                 }
             }
+        }
+        if (ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.MOVE
+                && state != null && !result.isEmpty()) {
+            AiStateSerializer.recordMoveTargetPick(state.turnCount);
         }
         logWhyCardPicks(ctx, candidates, scored, result);
         return result;
@@ -189,6 +185,13 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
         for (int i = 0; i < scored.size() && result.size() < effMax; i++) {
             if (result.size() < effMin || scored.get(i).score > 15.0) {
                 result.add(scored.get(i).index);
+            }
+        }
+        if (result.isEmpty() && state != null && effMax > 0) {
+            if (AiStateSerializer.getMoveTargetPicksThisTurn(state.turnCount) > 0 && !candidates.get(0).isOwnZone) {
+                result.add(scored.get(0).index);
+            } else {
+                AiStateSerializer.recordMoveZoneSkipped(state.turnCount);
             }
         }
         if (candidates.size() > 1) {
@@ -456,6 +459,30 @@ public final class HeuristicDecisionProvider implements AiDecisionProvider {
             sb.append(c != null && c.name != null && !c.name.isEmpty() ? c.name : ("#" + chosen.get(i)));
         }
         return sb.append("]").toString();
+    }
+
+    /** Shared heuristic card scorer used by both HeuristicDecisionProvider and LLM Overlay prompts. */
+    public static double scoreCardOption(AiBoardSnapshot state, AiPromptContext ctx, AiCardOption c) {
+        String ctxDescLow = (ctx != null && ctx.description != null) ? ctx.description.toLowerCase() : "";
+        boolean isRummageDiscard = (ctx != null && ctx.kind == PromptKind.DISCARD
+                && (ctxDescLow.contains("draw") || ctxDescLow.contains("引く") || ctxDescLow.contains("抽")));
+        return scoreCardOption(state, ctx, c, isRummageDiscard);
+    }
+
+    public static double scoreCardOption(AiBoardSnapshot state, AiPromptContext ctx, AiCardOption c, boolean isRummageDiscard) {
+        if (ctx == null || c == null) return 0.0;
+        switch (ctx.kind) {
+            case MULLIGAN:
+                return AiBoardEvaluator.scoreMulliganReturn(state, c);
+            case ENER_CHARGE:
+                return AiBoardEvaluator.scoreEnerCharge(state, c);
+            case DISCARD:
+                return isRummageDiscard
+                        ? AiBoardEvaluator.scoreHandCycleReturn(state, c)
+                        : AiBoardEvaluator.scoreDiscard(state, c);
+            default:
+                return AiBoardEvaluator.scoreTargetCard(state, ctx, c, ctx.targetHint);
+        }
     }
 
     private static final class ScoredIndex {

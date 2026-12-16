@@ -73,6 +73,8 @@ public final class AiStateSerializer {
     private static final Set<SIGNIZonePosition> lockedOppSigniZonesThisTurn = new HashSet<>();
     private static int activeDamageBlocksThisTurn = 0;
     private static int defenseArtsUsedThisTurn = 0;
+    private static int moveTargetPicksThisTurn = 0;
+    private static boolean moveZoneSkippedThisTurn = false;
 
     // Recently entered own SIGNI lane (so Enter abilities like WX26-P1-105 Code Eat Sesame Oil know
     // which exact lane they just landed in and match Trash card powers against the facing opponent SIGNI!)
@@ -309,6 +311,8 @@ public final class AiStateSerializer {
             lockedOppSigniZonesThisTurn.clear();
             activeDamageBlocksThisTurn = 0;
             defenseArtsUsedThisTurn = 0;
+            moveTargetPicksThisTurn = 0;
+            moveZoneSkippedThisTurn = false;
             pendingAttachTarget = null;
             lastEnteredOwnSigniTurn = -1;
             lastEnteredOwnSigniPos = null;
@@ -368,12 +372,32 @@ public final class AiStateSerializer {
         return neutralizedOppCardIdsThisTurn.contains(cardId);
     }
 
+    public static synchronized void recordMoveTargetPick(int turnCount) {
+        syncDefenseTurn(turnCount);
+        moveTargetPicksThisTurn++;
+    }
+
+    public static synchronized int getMoveTargetPicksThisTurn(int turnCount) {
+        return (turnCount == trackedDefenseTurn) ? moveTargetPicksThisTurn : 0;
+    }
+
+    public static synchronized void recordMoveZoneSkipped(int turnCount) {
+        syncDefenseTurn(turnCount);
+        moveZoneSkippedThisTurn = true;
+    }
+
+    public static synchronized boolean wasMoveZoneSkippedThisTurn(int turnCount) {
+        return (turnCount == trackedDefenseTurn) && moveZoneSkippedThisTurn;
+    }
+
     public static synchronized void resetDefenseTracking() {
         trackedDefenseTurn = -1;
         neutralizedOppCardIdsThisTurn.clear();
         lockedOppSigniZonesThisTurn.clear();
         activeDamageBlocksThisTurn = 0;
         defenseArtsUsedThisTurn = 0;
+        moveTargetPicksThisTurn = 0;
+        moveZoneSkippedThisTurn = false;
         pendingAttachTarget = null;
         lastEnteredOwnSigniTurn = -1;
         lastEnteredOwnSigniPos = null;

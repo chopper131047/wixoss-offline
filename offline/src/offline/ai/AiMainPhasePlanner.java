@@ -688,7 +688,11 @@ public final class AiMainPhasePlanner {
 
     /**
      * Scores the attack priority of an upright own SIGNI during ATTACK_SIGNI.
-     * Orders On-Attack removal/debuff FIRST so they clear/weaken blockers before other lanes swing!
+     * Priority (first -> last):
+     *   Double Crush (when dealing >=2 Life damage)
+     *   > Lancer = Assassin = On-Attack Removal (equal tactical tier)
+     *   > Winning / Open lane
+     *   > Losing lane (last)
      */
     public static double scoreSigniAttackOrder(AiBoardSnapshot state, LaneSnapshot ownLane, AiDifficulty diff) {
         if (state == null || ownLane == null || !ownLane.occupied || ownLane.downed || ownLane.cantAttack) {
@@ -704,35 +708,32 @@ public final class AiMainPhasePlanner {
             return 35.0;
         }
 
-        // 1. On-Attack removal / debuff / burn goes FIRST (may clear a blocker in another lane!)
-        if (ownLane.hasOnAttackRemoval) {
-            return 125.0 + (oppOccupied ? 5.0 : 0.0);
+        boolean canLancer = (ownLane.hasLancer || ownLane.hasSLancer) && oppOccupied && ownLane.power >= opp.power;
+        boolean canHitLife = !oppOccupied || ownLane.hasAssassin || canLancer;
+
+        // 1. Double Crush first when it can actually deal >= 2 Life Cloth damage
+        if (ownLane.crushDamage >= 2 && state.oppLifeCloth >= 2 && canHitLife) {
+            return 125.0 + ownLane.crushDamage * 5.0;
         }
 
-        // 2. Open lane with Double Crush when opponent has >= 2 Life Cloth
-        if (!oppOccupied) {
-            if (ownLane.crushDamage >= 2 && state.oppLifeCloth >= 2) {
-                return 108.0 + ownLane.crushDamage * 5.0;
+        // 2. Lancer = Assassin = On-Attack Removal (equal tactical tier)
+        if (ownLane.hasOnAttackRemoval || ownLane.hasAssassin || canLancer) {
+            double tieBreaker = (ownLane.power / 100000.0);
+            if (oppOccupied && ownLane.power >= opp.power) {
+                tieBreaker += (opp.power / 20000.0);
             }
-            return 92.0 + (ownLane.power / 10000.0);
+            return 105.0 + tieBreaker;
         }
 
-        // 3. Assassin into blocker (guaranteed Life Cloth damage)
-        if (ownLane.hasAssassin) {
-            return 100.0 + (ownLane.crushDamage >= 2 && state.oppLifeCloth >= 2 ? 12.0 : 0.0);
+        // 3. Normal open lane or winning battle (banish opposing SIGNI)
+        if (!oppOccupied) {
+            return 90.0 + (ownLane.power / 10000.0);
         }
-
-        // 4. Lancer / S-Lancer that can banish opposing SIGNI (banish + Life Cloth damage!)
-        if ((ownLane.hasLancer || ownLane.hasSLancer) && ownLane.power >= opp.power) {
-            return 96.0 + (opp.power / 2000.0);
-        }
-
-        // 5. Normal winning battle (banish opposing SIGNI)
         if (ownLane.power >= opp.power) {
             return 76.0 + (opp.power / 1000.0);
         }
 
-        // 6. Losing battle with no Assassin/On-Attack effect -> swing last (minimal priority)
+        // 4. Losing battle with no Assassin/On-Attack effect -> swing last (minimal priority)
         return 18.0;
     }
 
