@@ -1731,6 +1731,16 @@ public final class OfflineAiTest {
         assertEquals(1, z1.size(), "Opponent zone picker during MOVE selects 1 zone even when occupied");
         assertEquals(1, p2.size(), "2nd optional MOVE pick selects 1 card");
         assertEquals(0, p3.size(), "3rd optional MOVE pick in same turn returns [] to stop infinite ActionExchange loop");
+
+        // Verify LlmDecisionProvider also fast-paths optional MOVE (min=0) through the loop guard
+        AiStateSerializer.resetDefenseTracking();
+        LlmDecisionProvider llm = new LlmDecisionProvider(AiDifficulty.HARD);
+        assertEquals(1, llm.chooseCardIndices(board, moveCtx, moveCands, 0, 1).size(),
+                "LLM 1st optional MOVE pick delegates cleanly");
+        assertEquals(1, llm.chooseCardIndices(board, moveCtx, moveCands, 0, 1).size(),
+                "LLM 2nd optional MOVE pick delegates cleanly");
+        assertEquals(0, llm.chooseCardIndices(board, moveCtx, moveCands, 0, 1).size(),
+                "LLM 3rd optional MOVE pick returns [] to stop infinite ActionExchange loop");
         AiStateSerializer.resetDefenseTracking();
         System.out.println("[PASS] testOptionalMoveLoopGuard");
     }

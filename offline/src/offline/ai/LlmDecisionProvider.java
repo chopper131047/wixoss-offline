@@ -275,7 +275,9 @@ public final class LlmDecisionProvider implements AiDecisionProvider {
                 && (candidates.get(0).location == open.batoru.core.gameplay.GameConst.CardLocation.LOOKED
                 || candidates.get(0).location == open.batoru.core.gameplay.GameConst.CardLocation.REVEALED));
         boolean riseBasePick = (ctx != null && ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.RISE);
-        if (isGuard || forcedAll || singleMandatory || localMulligan || trivialSameEner || trivialBottomOrder || riseBasePick || isInFailureCooldown()) {
+        boolean optionalMovePick = (ctx != null && effMin == 0
+                && ctx.targetHint == open.batoru.core.gameplay.pickers.TargetFilter.TargetHint.MOVE);
+        if (isGuard || forcedAll || singleMandatory || localMulligan || trivialSameEner || trivialBottomOrder || riseBasePick || optionalMovePick || isInFailureCooldown()) {
             return fallback.chooseCardIndices(state, ctx, candidates, minPicks, maxPicks);
         }
 
